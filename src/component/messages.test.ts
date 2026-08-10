@@ -471,6 +471,37 @@ describe("agent", () => {
     expect(remainingMessages.page[0]._id).toBe(messageIds[1]);
   });
 
+  test("deleteByIds releases a file shared by multiple messages", async () => {
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {});
+    const { fileId } = await t.mutation(api.files.addFile, {
+      storageId: "shared-storage",
+      hash: "shared-hash",
+    });
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId: thread._id as Id<"threads">,
+      messages: [
+        { message: { role: "user", content: "one" }, fileIds: [fileId] },
+        {
+          message: { role: "assistant", content: "two" },
+          fileIds: [fileId],
+        },
+      ],
+    });
+    expect(await t.query(api.files.get, { fileId })).toMatchObject({
+      refcount: 2,
+    });
+
+    const messageIds = messages.map((message) => message._id as Id<"messages">);
+    await t.mutation(api.messages.deleteByIds, {
+      messageIds: [...messageIds, messageIds[0]],
+    });
+
+    expect(await t.query(api.files.get, { fileId })).toMatchObject({
+      refcount: 0,
+    });
+  });
+
   test("deleteByIds handles non-existent message IDs gracefully", async () => {
     const t = convexTest(schema, modules);
     const thread = await t.mutation(api.threads.createThread, {
@@ -923,5 +954,181 @@ describe("agent", () => {
     });
     expect(state.messages[0].embeddingId).toBeUndefined();
     expect(state.embedding).toBeNull();
+  });
+  test("releases files removed by a pending message replacement", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {});
+    const { fileId } = await t.mutation(api.files.addFile, {
+      storageId: "pending-storage",
+      hash: "pending-hash",
+    });
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId: thread._id as Id<"threads">,
+      messages: [
+        {
+          message: { role: "assistant", content: [] },
+          status: "pending",
+          fileIds: [fileId],
+        },
+      ],
+    });
+    expect(await t.query(api.files.get, { fileId })).toMatchObject({
+      refcount: 1,
+    });
+
+    await t.mutation(api.messages.addMessages, {
+      threadId: thread._id as Id<"threads">,
+      pendingMessageId: messages[0]._id as Id<"messages">,
+      messages: [{ message: { role: "assistant", content: "done" } }],
+    });
+
+    expect(await t.query(api.files.get, { fileId })).toMatchObject({
+      refcount: 0,
+    });
+    expect(
+      await t.run((ctx) =>
+        ctx.db.get("messages", messages[0]._id as Id<"messages">),
+      ),
+    ).not.toHaveProperty("fileIds");
+  });
+
+  test("transfers file ownership when a normal stream finishes with its message", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {});
+    const { fileId } = await t.mutation(api.files.addFile, {
+      storageId: "finished-storage",
+      hash: "finished-hash",
+    });
+    const url = "https://example.com/finished.pdf";
+    const streamId = await t.mutation(api.streams.create, {
+      threadId: thread._id as Id<"threads">,
+      order: 0,
+      stepOrder: 0,
+      format: "UIMessageChunk",
+    });
+    await t.mutation(api.streams.addDelta, {
+      streamId,
+      start: 0,
+      end: 1,
+      parts: [{ type: "file", url, mediaType: "application/pdf" }],
+      fileRefs: [{ url, fileId }],
+    });
+    expect(await t.query(api.files.get, { fileId })).toMatchObject({
+      refcount: 1,
+    });
+
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId: thread._id as Id<"threads">,
+      messages: [
+        {
+          message: {
+            role: "assistant",
+            content: [
+              { type: "file", data: url, mediaType: "application/pdf" },
+            ],
+          },
+          fileIds: [fileId],
+        },
+      ],
+      finishStreamId: streamId,
+    });
+
+    expect(messages[0]).toMatchObject({ fileIds: [fileId] });
+    expect(await t.query(api.files.get, { fileId })).toMatchObject({
+      refcount: 1,
+    });
+    const stream = await t.run((ctx) =>
+      ctx.db.get("streamingMessages", streamId),
+    );
+    expect(stream).toMatchObject({ state: { kind: "finished" } });
+    expect(stream).not.toHaveProperty("fileRefs");
+  });
+
+  test("transfers an aborted stream file owner to its recovered message", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {});
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId: thread._id as Id<"threads">,
+      messages: [
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+    });
+    const pending = messages[0]!;
+    const { fileId } = await t.mutation(api.files.addFile, {
+      storageId: "stream-storage",
+      hash: "stream-hash",
+      filename: "stream.pdf",
+      mediaType: "application/pdf",
+    });
+    const url = "https://example.com/stream.pdf";
+    const streamId = await t.mutation(api.streams.create, {
+      threadId: thread._id as Id<"threads">,
+      order: pending.order,
+      stepOrder: pending.stepOrder,
+      format: "UIMessageChunk",
+    });
+    await t.mutation(api.streams.addDelta, {
+      streamId,
+      start: 0,
+      end: 3,
+      parts: [
+        { type: "start-step" },
+        { type: "file", url, mediaType: "application/pdf" },
+        { type: "finish-step" },
+      ],
+      fileRefs: [{ url, fileId }],
+    });
+    await t.mutation(api.streams.abort, {
+      streamId,
+      reason: "interrupted",
+    });
+    expect(await t.query(api.files.get, { fileId })).toMatchObject({
+      refcount: 1,
+    });
+
+    await t.mutation(api.messages.finalizeMessage, {
+      messageId: pending._id as Id<"messages">,
+      result: { status: "success" },
+    });
+
+    expect(
+      await t.run((ctx) =>
+        ctx.db.get("messages", pending._id as Id<"messages">),
+      ),
+    ).toMatchObject({ fileIds: [fileId], status: "success" });
+    expect(await t.query(api.files.get, { fileId })).toMatchObject({
+      refcount: 1,
+    });
+    expect(
+      await t.run((ctx) => ctx.db.get("streamingMessages", streamId)),
+    ).not.toHaveProperty("fileRefs");
+  });
+
+  test("releases an abandoned stream file when the stream is deleted", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {});
+    const { fileId } = await t.mutation(api.files.addFile, {
+      storageId: "abandoned-storage",
+      hash: "abandoned-hash",
+    });
+    const streamId = await t.mutation(api.streams.create, {
+      threadId: thread._id as Id<"threads">,
+      order: 0,
+      stepOrder: 0,
+      format: "UIMessageChunk",
+    });
+    await t.mutation(api.streams.addDelta, {
+      streamId,
+      start: 0,
+      end: 1,
+      parts: [{ type: "file", url: "https://example.com/abandoned" }],
+      fileRefs: [{ url: "https://example.com/abandoned", fileId }],
+    });
+
+    await t.mutation(api.streams.deleteStreamSync, { streamId });
+
+    expect(await t.query(api.files.get, { fileId })).toMatchObject({
+      refcount: 0,
+    });
   });
 });

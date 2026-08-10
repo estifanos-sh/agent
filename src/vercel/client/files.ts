@@ -18,6 +18,57 @@ import type { StorageReader } from "convex/server";
 
 export const MAX_FILE_SIZE = 1024 * 64;
 
+export function decodeInlineFileData(
+  value: string,
+): { data: ArrayBuffer; mediaType?: string } | undefined {
+  let payload = value;
+  let mediaType: string | undefined;
+  let base64 = true;
+
+  if (value.startsWith("data:")) {
+    const comma = value.indexOf(",");
+    if (comma === -1) return undefined;
+    const metadata = value.slice(5, comma).split(";");
+    mediaType = metadata[0]?.includes("/") ? metadata[0] : undefined;
+    base64 = metadata.slice(1).some((part) => part.toLowerCase() === "base64");
+    payload = value.slice(comma + 1);
+  }
+
+  try {
+    const bytes = base64
+      ? decodeBase64(payload)
+      : new TextEncoder().encode(decodeURIComponent(payload));
+    return bytes ? { data: toArrayBuffer(bytes), mediaType } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function decodeBase64(value: string): Uint8Array | undefined {
+  const normalized = value
+    .replace(/\s/g, "")
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
+  if (
+    normalized.length % 4 === 1 ||
+    !/^[A-Za-z0-9+/]*={0,2}$/.test(normalized) ||
+    /=/.test(normalized.slice(0, -2))
+  ) {
+    return undefined;
+  }
+  const decoded = atob(
+    normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "="),
+  );
+  return Uint8Array.from(decoded, (character) => character.charCodeAt(0));
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  return bytes.buffer.slice(
+    bytes.byteOffset,
+    bytes.byteOffset + bytes.byteLength,
+  ) as ArrayBuffer;
+}
+
 type File = {
   url: string;
   fileId: string;
@@ -67,6 +118,7 @@ export async function storeFile(
   const reused = await ctx.runMutation(component.files.useExistingFile, {
     hash,
     filename,
+    mediaType: blob.type || undefined,
   });
   if (reused) {
     const url = (await ctx.storage.getUrl(reused.storageId))!;
@@ -82,35 +134,59 @@ export async function storeFile(
     };
   }
   const newStorageId = await ctx.storage.store(blob);
-  if (sha256) {
-    const metadata = await ctx.storage.getMetadata(newStorageId);
-    if (metadata?.sha256 !== sha256) {
-      throw new Error("Hash mismatch: " + metadata?.sha256 + " != " + sha256);
-    }
-  }
-  const { fileId, storageId } = await ctx.runMutation(component.files.addFile, {
-    storageId: newStorageId,
-    hash,
-    filename,
-    mediaType: blob.type,
-  });
-  const url = (await ctx.storage.getUrl(storageId as Id<"_storage">))!;
-  if (storageId !== newStorageId) {
-    // We're re-using another file's storageId
-    // Because we try to reuse the file above, this should be very very rare
-    // and only in the case of racing to check then store the file.
-    await ctx.storage.delete(newStorageId);
-  }
-  return {
-    ...getParts(url, blob.type, filename),
-    file: {
-      url,
-      fileId,
-      storageId: storageId as Id<"_storage">,
-      hash,
-      filename,
-    },
+  let newStorageRegistered = false;
+  let cleanupAttempted = false;
+  const cleanupNewStorage = async () => {
+    if (cleanupAttempted) return;
+    cleanupAttempted = true;
+    // A competing writer may have won registration. Its result is still
+    // usable if deleting our now-unreferenced blob happens to fail.
+    await ctx.storage.delete(newStorageId).catch(() => {});
   };
+  try {
+    if (sha256) {
+      const metadata = await ctx.storage.getMetadata(newStorageId);
+      if (metadata?.sha256 !== sha256) {
+        throw new Error(
+          "Hash mismatch: " + metadata?.sha256 + " != " + sha256,
+        );
+      }
+    }
+    const { fileId, storageId } = await ctx.runMutation(
+      component.files.addFile,
+      {
+        storageId: newStorageId,
+        hash,
+        filename,
+        mediaType: blob.type,
+      },
+    );
+    newStorageRegistered = storageId === newStorageId;
+    // A competing request can win after useExistingFile but before addFile.
+    // Delete our losing blob before reading the existing file's URL.
+    if (!newStorageRegistered) {
+      await cleanupNewStorage();
+    }
+    const url = await ctx.storage.getUrl(storageId as Id<"_storage">);
+    if (!url) {
+      throw new Error(`File not found in storage: ${storageId}`);
+    }
+    return {
+      ...getParts(url, blob.type, filename),
+      file: {
+        url,
+        fileId,
+        storageId: storageId as Id<"_storage">,
+        hash,
+        filename,
+      },
+    };
+  } catch (error) {
+    if (!newStorageRegistered && !cleanupAttempted) {
+      await cleanupNewStorage().catch(() => {});
+    }
+    throw error;
+  }
 }
 
 /**

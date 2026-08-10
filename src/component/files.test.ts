@@ -1,15 +1,32 @@
 /// <reference types="vite/client" />
 
 import { convexTest } from "convex-test";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { api } from "./_generated/api.js";
 import schema from "./schema.js";
 import { modules } from "./setup.test.js";
 import type { Doc } from "./_generated/dataModel.js";
 import type { PaginationResult } from "convex/server";
+import { changeRefcount } from "./files.js";
 
 describe("files", () => {
-  test("addFile increments refcount and does not create a new entry", async () => {
+  test("refcount underflow is diagnosed and clamped during cleanup", async () => {
+    const t = convexTest(schema, modules);
+    const { fileId } = await t.mutation(api.files.addFile, {
+      storageId: "orphan-storage",
+      hash: "orphan-hash",
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await t.run((ctx) => changeRefcount(ctx, [fileId], []));
+
+    expect(error).toHaveBeenCalledOnce();
+    expect(await t.query(api.files.get, { fileId })).toMatchObject({
+      refcount: 0,
+    });
+    error.mockRestore();
+  });
+  test("addFile registration is ownership-neutral on dedupe", async () => {
     const t = convexTest(schema, modules);
     const storageId = "storage-1";
     const hash = "hash-1";
@@ -34,6 +51,9 @@ describe("files", () => {
       mimeType: "text/plain",
     });
     expect(fileId2).toBe(fileId);
+    expect(await t.query(api.files.get, { fileId })).toMatchObject({
+      refcount: 0,
+    });
     // Add the same file with a different filename (should create a new entry)
     const { fileId: fileId3 } = await t.mutation(api.files.addFile, {
       storageId,
@@ -50,6 +70,58 @@ describe("files", () => {
       mimeType: "text/plain",
     });
     expect(fileId4).not.toBe(fileId);
+    // Media type is part of the durable file identity.
+    const { fileId: jsonFileId } = await t.mutation(api.files.addFile, {
+      storageId: "storage-json",
+      hash,
+      filename,
+      mediaType: " Application/JSON ",
+    });
+    expect(jsonFileId).not.toBe(fileId);
+    const { fileId: normalizedJsonFileId } = await t.mutation(
+      api.files.addFile,
+      {
+        storageId: "storage-json-duplicate",
+        hash,
+        filename,
+        mediaType: "application/json",
+      },
+    );
+    expect(normalizedJsonFileId).toBe(jsonFileId);
+  });
+
+  test("refreshes vacuum safety timestamps through registration and ownership", async () => {
+    vi.useFakeTimers();
+    try {
+      const t = convexTest(schema, modules);
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      const { fileId } = await t.mutation(api.files.addFile, {
+        storageId: "storage",
+        hash: "hash",
+        filename: "file.txt",
+      });
+
+      for (const use of [
+        () => t.mutation(api.files.addFile, {
+          storageId: "replacement-storage",
+          hash: "hash",
+          filename: "file.txt",
+        }),
+        () => t.mutation(api.files.useExistingFile, {
+          hash: "hash",
+          filename: "file.txt",
+        }),
+        () => t.run((ctx) => changeRefcount(ctx, [], [fileId])),
+      ]) {
+        vi.advanceTimersByTime(1_000);
+        await use();
+        expect((await t.query(api.files.get, { fileId }))?.lastTouchedAt).toBe(
+          Date.now(),
+        );
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("useExistingFile only matches files with the same hash and filename", async () => {
@@ -63,6 +135,12 @@ describe("files", () => {
       hash,
       filename,
       mimeType: "text/plain",
+    });
+    const { fileId: jsonFileId } = await t.mutation(api.files.addFile, {
+      storageId: "storage-json",
+      hash,
+      filename,
+      mediaType: "application/json",
     });
     // Should match
     const fileId2 = await t.mutation(api.files.useExistingFile, {
@@ -81,6 +159,18 @@ describe("files", () => {
       hash,
     });
     expect(fileId4).toBeNull();
+    const jsonMatch = await t.mutation(api.files.useExistingFile, {
+      hash,
+      filename,
+      mediaType: "APPLICATION/JSON",
+    });
+    expect(jsonMatch?.fileId).toBe(jsonFileId);
+    const mediaTypeMiss = await t.mutation(api.files.useExistingFile, {
+      hash,
+      filename,
+      mediaType: "image/png",
+    });
+    expect(mediaTypeMiss).toBeNull();
   });
 
   test("getFilesToDelete paginates through files with refcount 0 one at a time", async () => {

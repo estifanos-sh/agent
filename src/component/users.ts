@@ -195,7 +195,9 @@ async function deletePageForUserId(
         numItems: 100,
         cursor: args.messagesCursor,
       });
-    await Promise.all(messages.page.map((m) => deleteMessage(ctx, m)));
+    for (const message of messages.page) {
+      await deleteMessage(ctx, message);
+    }
 
     if (messages.isDone) {
       // Messages are done, move to streams deletion phase

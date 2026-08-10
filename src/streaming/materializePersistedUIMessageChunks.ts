@@ -27,12 +27,17 @@ export type PersistedStreamMetadata = {
   status: "success" | "failed";
   error?: string;
 };
+export type PersistedStreamFileRef = {
+  url: string;
+  fileId: NonNullable<MessageWithMetadataInternal["fileIds"]>[number];
+};
 
 /** Projects persisted UI-message chunks into durable component messages. */
 export function projectPersistedUIMessageChunks(
   stream: StreamMessage,
   chunks: readonly unknown[],
   metadata: PersistedStreamMetadata,
+  fileRefs: readonly PersistedStreamFileRef[] = [],
 ): MessageWithMetadataInternal[] {
   if (stream.format !== "UIMessageChunk") {
     throw new Error(
@@ -60,6 +65,7 @@ export function projectPersistedUIMessageChunks(
     reduced.state.parts,
     stream,
     metadata,
+    fileRefs,
   );
 }
 
@@ -91,6 +97,7 @@ export function projectPersistedUIMessageChunkParts(
   parts: PersistedUIMessagePart[],
   stream: StreamMessage,
   metadata: PersistedStreamMetadata,
+  fileRefs: readonly PersistedStreamFileRef[] = [],
 ): MessageWithMetadataInternal[] {
   const blocks: PersistedUIMessagePart[][] = [];
   let block: PersistedUIMessagePart[] = [];
@@ -120,6 +127,7 @@ export function projectPersistedUIMessageChunkParts(
   const messages: Array<{
     message: Message;
     sources: ReturnType<typeof projectSources>;
+    fileIds?: NonNullable<MessageWithMetadataInternal["fileIds"]>;
   }> = [];
   for (const current of blocks) {
     const sources = projectSources(current);
@@ -215,9 +223,16 @@ export function projectPersistedUIMessageChunkParts(
       }
     }
     if (assistantContent.length > 0) {
+      const fileIds = projectFileIds(
+        current,
+        fileRefs,
+        true,
+        (part) => part.providerExecuted === true,
+      );
       messages.push({
         message: { role: "assistant", content: assistantContent },
         sources,
+        ...(fileIds.length > 0 ? { fileIds } : {}),
       });
     }
 
@@ -252,14 +267,21 @@ export function projectPersistedUIMessageChunkParts(
       }
     }
     if (toolContent.length > 0) {
+      const fileIds = projectFileIds(
+        current,
+        fileRefs,
+        false,
+        (part) => part.providerExecuted !== true,
+      );
       messages.push({
         message: { role: "tool", content: toolContent },
         sources: [],
+        ...(fileIds.length > 0 ? { fileIds } : {}),
       });
     }
   }
 
-  return messages.map(({ message, sources }) => {
+  return messages.map(({ message, sources, fileIds }) => {
     const content = Array.isArray(message.content) ? message.content : [];
     const providerMetadataValue = content.find(
       (part) => part.providerOptions !== undefined,
@@ -277,6 +299,7 @@ export function projectPersistedUIMessageChunkParts(
         ? { providerMetadata: providerMetadataValue }
         : {}),
       sources,
+      ...(fileIds?.length ? { fileIds } : {}),
       reasoning: content
         .filter(
           (part): part is Extract<MessageContentParts, { type: "reasoning" }> =>
@@ -287,6 +310,56 @@ export function projectPersistedUIMessageChunkParts(
       ...(metadata.error !== undefined ? { error: metadata.error } : {}),
     } satisfies MessageWithMetadataInternal;
   });
+}
+
+function projectFileIds(
+  parts: PersistedUIMessagePart[],
+  fileRefs: readonly PersistedStreamFileRef[],
+  includeTopLevel: boolean,
+  includeTool: (part: PersistedToolPart) => boolean,
+) {
+  const urls = new Set<string>();
+  for (const part of parts) {
+    if (
+      includeTopLevel &&
+      (part.type === "file" || part.type === "reasoning-file")
+    ) {
+      urls.add(part.url);
+    }
+    if (
+      isToolPart(part) &&
+      part.state === "output-available" &&
+      includeTool(part)
+    ) {
+      for (const url of canonicalToolOutputFileUrls(part.output)) {
+        urls.add(url);
+      }
+    }
+  }
+  return [
+    ...new Set(
+      fileRefs
+        .filter(({ url }) => urls.has(url))
+        .map(({ fileId }) => fileId),
+    ),
+  ];
+}
+
+function canonicalToolOutputFileUrls(output: unknown): string[] {
+  if (!isRecord(output) || output.type !== "content") return [];
+  if (!Array.isArray(output.value)) return [];
+  return output.value.flatMap((part) => {
+    if (!isRecord(part) || part.type !== "file" || !isRecord(part.data)) {
+      return [];
+    }
+    return part.data.type === "url" && typeof part.data.url === "string"
+      ? [part.data.url]
+      : [];
+  });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
 }
 
 function projectSources(parts: PersistedUIMessagePart[]) {

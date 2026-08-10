@@ -1,5 +1,5 @@
 import { paginator } from "convex-helpers/server/pagination";
-import type { Id } from "./_generated/dataModel.js";
+import type { Doc, Id } from "./_generated/dataModel.js";
 import { mutation, type MutationCtx, query } from "./_generated/server.js";
 import { schema, v } from "./schema.js";
 import { paginationOptsValidator } from "convex/server";
@@ -28,18 +28,21 @@ export async function addFileHandler(
   args: Infer<typeof addFileArgs>,
 ) {
   // Support both mediaType (preferred) and mimeType (deprecated)
-  const mediaType = args.mediaType ?? args.mimeType;
+  const mediaType = normalizeMediaType(args.mediaType ?? args.mimeType);
 
-  const existingFile = await ctx.db
+  const existingFiles = await ctx.db
     .query("files")
     .withIndex("hash", (q) => q.eq("hash", args.hash))
     // eslint-disable-next-line @convex-dev/no-filter-in-query -- We do not expect many files with the same hash and different filenames
     .filter((q) => q.eq(q.field("filename"), args.filename))
-    .first();
+    .collect();
+  const existingFile = existingFiles.find((file) =>
+    sameMediaType(file, mediaType),
+  );
   if (existingFile) {
-    // increment the refcount
+    // Registration is not ownership. Messages and in-flight streams acquire
+    // ownership explicitly when they persist a reference to this file.
     await ctx.db.patch("files", existingFile._id, {
-      refcount: existingFile.refcount + 1,
       lastTouchedAt: Date.now(),
     });
     return {
@@ -83,14 +86,18 @@ export const useExistingFile = mutation({
   args: {
     hash: v.string(),
     filename: v.optional(v.string()),
+    mediaType: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    const file = await ctx.db
+    const files = await ctx.db
       .query("files")
       .withIndex("hash", (q) => q.eq("hash", args.hash))
       // eslint-disable-next-line @convex-dev/no-filter-in-query -- We do not expect many files with the same hash and different filenames
       .filter((q) => q.eq(q.field("filename"), args.filename))
-      .first();
+      .collect();
+    const file = files.find((candidate) =>
+      sameMediaType(candidate, normalizeMediaType(args.mediaType)),
+    );
     if (!file) {
       return null;
     }
@@ -108,36 +115,54 @@ export const useExistingFile = mutation({
   ),
 });
 
+function normalizeMediaType(value: string | undefined) {
+  const normalized = value?.trim().toLowerCase();
+  return normalized || undefined;
+}
+
+function sameMediaType(
+  file: Pick<Doc<"files">, "mediaType" | "mimeType">,
+  expected: string | undefined,
+) {
+  return (
+    expected === undefined ||
+    normalizeMediaType(file.mediaType ?? file.mimeType) === expected
+  );
+}
+
+/** Transfer ownership between two durable records. */
 export async function changeRefcount(
   ctx: MutationCtx,
-  prev: Id<"files">[],
+  previous: Id<"files">[],
   next: Id<"files">[],
 ) {
-  const prevSet = new Set(prev);
+  const previousSet = new Set(previous);
   const nextSet = new Set(next);
-  for (const fileId of prevSet) {
-    if (!nextSet.has(fileId)) {
-      const file = await ctx.db.get("files", fileId);
-      if (file) {
-        await ctx.db.patch("files", fileId, {
-          refcount: file.refcount - 1,
-        });
-      } else {
+  for (const fileId of new Set([...previousSet, ...nextSet])) {
+    const increment = Number(!previousSet.has(fileId) && nextSet.has(fileId));
+    const decrement = Number(previousSet.has(fileId) && !nextSet.has(fileId));
+    if (increment === 0 && decrement === 0) continue;
+    const file = await ctx.db.get("files", fileId);
+    if (!file) {
+      if (increment === 0) {
         console.error(`File ${fileId} not found when decrementing refcount`);
+        continue;
       }
+      throw new Error(`File ${fileId} not found when incrementing refcount`);
     }
-  }
-  for (const fileId of nextSet) {
-    if (!prevSet.has(fileId)) {
-      const file = await ctx.db.get("files", fileId);
-      if (file) {
-        await ctx.db.patch("files", fileId, {
-          refcount: file.refcount + 1,
-        });
-      } else {
-        throw new Error(`File ${fileId} not found when incrementing refcount`);
-      }
+    if (file.refcount < decrement) {
+      // Cleanup must stay live even if a legacy or partially-recovered record
+      // has already released this ownership. Do not let a negative count make
+      // its message/stream undeletable; retain a diagnostic and clamp at zero.
+      console.error(
+        `File ${fileId} refcount underflow: ${file.refcount} - ${decrement}`,
+      );
     }
+    const delta = increment - decrement;
+    await ctx.db.patch("files", fileId, {
+      refcount: Math.max(0, file.refcount + delta),
+      ...(delta > 0 ? { lastTouchedAt: Date.now() } : {}),
+    });
   }
 }
 
@@ -153,14 +178,7 @@ export async function copyFileHandler(
   ctx: MutationCtx,
   args: { fileId: Id<"files"> },
 ) {
-  const file = await ctx.db.get("files", args.fileId);
-  if (!file) {
-    throw new Error("File not found");
-  }
-  await ctx.db.patch("files", args.fileId, {
-    refcount: file.refcount + 1,
-    lastTouchedAt: Date.now(),
-  });
+  await changeRefcount(ctx, [], [args.fileId]);
 }
 
 /**

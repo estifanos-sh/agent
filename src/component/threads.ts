@@ -232,7 +232,9 @@ async function deletePageForThreadIdHandler(
       numItems: args.limit ?? 100,
       cursor: args.cursor ?? null,
     });
-  await Promise.all(messages.page.map((m) => deleteMessage(ctx, m)));
+  for (const message of messages.page) {
+    await deleteMessage(ctx, message);
+  }
   if (messages.isDone) {
     const thread = await ctx.db.get("threads", args.threadId);
     if (thread) {

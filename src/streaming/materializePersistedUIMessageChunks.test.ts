@@ -9,6 +9,7 @@ import {
   getPersistedUIMessageChunkParts,
   projectPersistedUIMessageChunks,
 } from "./materializePersistedUIMessageChunks.js";
+import type { Id } from "../component/_generated/dataModel.js";
 
 const stream: StreamMessage = {
   streamId: "stream-1",
@@ -21,6 +22,38 @@ const stream: StreamMessage = {
 };
 
 describe("projectPersistedUIMessageChunks", () => {
+  it("attaches stream file ownership to the message that references its URL", () => {
+    const fileId = "file-1" as Id<"files">;
+    const messages = projectPersistedUIMessageChunks(
+      stream,
+      [
+        { type: "start-step" },
+        {
+          type: "file",
+          url: "https://example.com/stored",
+          mediaType: "application/pdf",
+        },
+        { type: "finish-step" },
+        { type: "start-step" },
+        {
+          type: "reasoning-file",
+          url: "https://example.com/alias",
+          mediaType: "application/pdf",
+        },
+      ],
+      { status: "failed" },
+      [
+        { url: "https://example.com/stored", fileId },
+        { url: "https://example.com/alias", fileId },
+      ],
+    );
+
+    expect(messages.map(({ fileIds }) => fileIds)).toEqual([
+      [fileId],
+      [fileId],
+    ]);
+  });
+
   it("preserves canonical content tool outputs", () => {
     const canonicalOutput = {
       type: "content",

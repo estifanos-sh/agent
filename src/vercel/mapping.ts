@@ -20,6 +20,7 @@ import {
   type JSONValue,
 } from "ai";
 import {
+  vMessage,
   vMessageWithMetadata,
   type vSourcePart,
   type Message,
@@ -43,7 +44,11 @@ import {
 } from "../validators.js";
 import type { ActionCtx, AgentComponent } from "./client/types.js";
 import type { MutationCtx } from "./client/types.js";
-import { MAX_FILE_SIZE, storeFile } from "./client/files.js";
+import {
+  decodeInlineFileData,
+  MAX_FILE_SIZE,
+  storeFile,
+} from "./client/files.js";
 import type { Infer } from "convex/values";
 import {
   convertUint8ArrayToBase64,
@@ -77,10 +82,69 @@ export type SerializedContent = Message["content"];
 
 export type SerializedMessage = Message;
 
+const persistedContentPartTypes = new Set([
+  "text",
+  "image",
+  "file",
+  "tool-call",
+  "tool-result",
+  "reasoning",
+  "reasoning-file",
+  "custom",
+  "redacted-reasoning",
+  "source",
+  "tool-approval-request",
+  "tool-approval-response",
+]);
+
+export function validateMessageForPersistence(
+  message: ModelMessage | Message,
+): SerializedMessage {
+  if (Array.isArray(message.content)) {
+    for (const part of message.content as Array<{ type?: string }>) {
+      if (!part.type || !persistedContentPartTypes.has(part.type)) {
+        throw new Error(`unsupported content part type "${part.type}"`);
+      }
+    }
+  }
+  return parse(vMessage, {
+    role: message.role,
+    content: fromModelMessageContent(message.content as Content),
+    ...(message.providerOptions
+      ? { providerOptions: message.providerOptions }
+      : {}),
+  }) as SerializedMessage;
+}
+
+export async function serializeMessages(
+  ctx: ActionCtx | MutationCtx,
+  component: AgentComponent,
+  messages: readonly (ModelMessage | Message)[],
+): Promise<Array<{ message: SerializedMessage; fileIds?: string[] }>> {
+  const validated = messages.map(validateMessageForPersistence);
+  return Promise.all(
+    validated.map((message) =>
+      serializeValidatedMessage(ctx, component, message),
+    ),
+  );
+}
+
 export async function serializeMessage(
   ctx: ActionCtx | MutationCtx,
   component: AgentComponent,
   message: ModelMessage | Message,
+): Promise<{ message: SerializedMessage; fileIds?: string[] }> {
+  return serializeValidatedMessage(
+    ctx,
+    component,
+    validateMessageForPersistence(message),
+  );
+}
+
+async function serializeValidatedMessage(
+  ctx: ActionCtx | MutationCtx,
+  component: AgentComponent,
+  message: SerializedMessage,
 ): Promise<{ message: SerializedMessage; fileIds?: string[] }> {
   const { content, fileIds } = await serializeContent(
     ctx,
@@ -115,18 +179,53 @@ export function fromModelMessage(message: ModelMessage): Message {
 export async function serializeOrThrow(
   message: ModelMessage | Message,
 ): Promise<SerializedMessage> {
-  const { content } = await serializeContent(
-    {} as any,
-    {} as any,
-    message.content,
+  const serialized = validateMessageForPersistence(message);
+  if (hasOversizedInlineFile(serialized.content)) {
+    throw oversizedFileOutsideActionError();
+  }
+  return serialized;
+}
+
+function hasOversizedInlineFile(content: SerializedContent): boolean {
+  if (typeof content === "string") return false;
+  return content.some((part) => {
+    if (part.type === "image") {
+      const data = inlineDataArrayBuffer(part.image);
+      return data !== undefined && data.byteLength > MAX_FILE_SIZE;
+    }
+    if (part.type === "file") {
+      const data = inlineDataArrayBuffer(part.data);
+      return data !== undefined && data.byteLength > MAX_FILE_SIZE;
+    }
+    if (part.type === "reasoning-file") {
+      const data = inlineDataArrayBuffer(part.data ?? part.url);
+      return data !== undefined && data.byteLength > MAX_FILE_SIZE;
+    }
+    if (part.type === "tool-result" && part.output?.type === "content") {
+      return part.output.value.some((outputPart) => {
+        if (outputPart.type !== "file") return false;
+        const data =
+          outputPart.data.type === "data"
+            ? inlineDataArrayBuffer(outputPart.data.data)
+            : outputPart.data.type === "url"
+              ? inlineDataArrayBuffer(outputPart.data.url)
+            : outputPart.data.type === "text"
+              ? new TextEncoder().encode(outputPart.data.text).byteLength
+              : undefined;
+        return typeof data === "number"
+          ? data > MAX_FILE_SIZE
+          : data !== undefined && data.byteLength > MAX_FILE_SIZE;
+      });
+    }
+    return false;
+  });
+}
+
+function oversizedFileOutsideActionError(): Error {
+  return new Error(
+    "You're trying to save a file that's too large in a mutation / workflow. " +
+      "You can store the file in file storage from an action first, then pass a URL instead.",
   );
-  return {
-    role: message.role,
-    content,
-    ...(message.providerOptions
-      ? { providerOptions: message.providerOptions }
-      : {}),
-  } as SerializedMessage;
 }
 
 export function toModelMessage(
@@ -320,15 +419,25 @@ async function serializeStepMessages<TOOLS extends ToolSet>(
   } satisfies Omit<MessageWithMetadata, "message" | "text" | "fileIds">;
   const toolFields = { sources: step.sources };
 
+  const validated = messagesToSerialize.map((message) =>
+    parse(vMessageWithMetadata, {
+      message: validateMessageForPersistence(message),
+      ...(message.role === "tool" ? toolFields : assistantFields),
+      text: step.text,
+    }),
+  );
   const messages: MessageWithMetadata[] = await Promise.all(
-    messagesToSerialize.map(async (msg): Promise<MessageWithMetadata> => {
-      const { message, fileIds } = await serializeMessage(ctx, component, msg);
-      return parse(vMessageWithMetadata, {
+    validated.map(async (prepared): Promise<MessageWithMetadata> => {
+      const { message, fileIds } = await serializeValidatedMessage(
+        ctx,
+        component,
+        prepared.message,
+      );
+      return {
+        ...prepared,
         message,
-        ...(message.role === "tool" ? toolFields : assistantFields),
-        text: step.text,
         fileIds,
-      });
+      };
     }),
   );
   return { messages };
@@ -406,15 +515,16 @@ export async function serializeContent(
           let image =
             toStoredProviderReference(part.image) ??
             serializeDataOrUrl(part.image);
-          if (
-            image instanceof ArrayBuffer &&
-            image.byteLength > MAX_FILE_SIZE
-          ) {
+          const inline = inlineData(image);
+          if (inline && inline.data.byteLength > MAX_FILE_SIZE) {
             const { file } = await storeFile(
               ctx,
               component,
-              new Blob([image], {
-                type: getMimeOrMediaType(part) || guessMimeType(image),
+              new Blob([inline.data], {
+                type:
+                  getMimeOrMediaType(part) ||
+                  inline.mediaType ||
+                  guessMimeType(inline.data),
               }),
             );
             image = file.url;
@@ -431,11 +541,15 @@ export async function serializeContent(
           let data =
             toStoredProviderReference(part.data) ??
             serializeDataOrUrl(part.data);
-          if (data instanceof ArrayBuffer && data.byteLength > MAX_FILE_SIZE) {
+          const inline = inlineData(data);
+          if (inline && inline.data.byteLength > MAX_FILE_SIZE) {
             const { file } = await storeFile(
               ctx,
               component,
-              new Blob([data], { type: getMimeOrMediaType(part) }),
+              new Blob([inline.data], {
+                type: getMimeOrMediaType(part) || inline.mediaType,
+              }),
+              { filename: part.filename },
             );
             data = file.url;
             fileIds.push(file.fileId);
@@ -466,7 +580,9 @@ export async function serializeContent(
           } satisfies Infer<typeof vToolCallPart>;
         }
         case "tool-result": {
-          return serializeToolResult(part, metadata);
+          const result = serializeToolResult(part, metadata);
+          await materializeToolResultFiles(ctx, component, result, fileIds);
+          return result;
         }
         case "reasoning": {
           return {
@@ -480,9 +596,23 @@ export async function serializeContent(
           } satisfies Infer<typeof vReasoningPart>;
         }
         case "reasoning-file": {
+          const reasoningFile = serializeReasoningFile(part);
+          const data = inlineDataArrayBuffer(
+            reasoningFile.data ?? reasoningFile.url,
+          );
+          if (data && data.byteLength > MAX_FILE_SIZE) {
+            const { file } = await storeFile(
+              ctx,
+              component,
+              new Blob([data], { type: part.mediaType }),
+            );
+            delete reasoningFile.data;
+            reasoningFile.url = file.url;
+            fileIds.push(file.fileId);
+          }
           return {
             type: part.type,
-            ...serializeReasoningFile(part),
+            ...reasoningFile,
             mediaType: part.mediaType,
             ...metadata,
           } satisfies Infer<typeof vReasoningFilePart>;
@@ -536,7 +666,59 @@ export async function serializeContent(
   };
 }
 
-export function fromModelMessageContent(content: Content): Message["content"] {
+async function materializeToolResultFiles(
+  ctx: ActionCtx | MutationCtx,
+  component: AgentComponent,
+  result: Infer<typeof vToolResultPart>,
+  fileIds: string[],
+) {
+  const { output } = result;
+  if (!output || output.type !== "content") return;
+  for (const part of output.value) {
+    if (part.type !== "file") continue;
+    const data =
+      part.data.type === "data"
+        ? inlineDataArrayBuffer(part.data.data)
+        : part.data.type === "url"
+          ? inlineDataArrayBuffer(part.data.url)
+        : part.data.type === "text"
+          ? toArrayBuffer(new TextEncoder().encode(part.data.text))
+          : undefined;
+    if (!data || data.byteLength <= MAX_FILE_SIZE) continue;
+
+    const { file } = await storeFile(
+      ctx,
+      component,
+      new Blob([data], { type: part.mediaType }),
+      { filename: part.filename },
+    );
+    part.data = { type: "url", url: file.url };
+    fileIds.push(file.fileId);
+  }
+}
+
+function inlineDataArrayBuffer(data: unknown): ArrayBuffer | undefined {
+  return inlineData(data)?.data;
+}
+
+function inlineData(
+  data: unknown,
+): { data: ArrayBuffer; mediaType?: string } | undefined {
+  if (data instanceof ArrayBuffer) return { data };
+  if (typeof data === "string") return decodeInlineFileData(data);
+  return undefined;
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  return bytes.buffer.slice(
+    bytes.byteOffset,
+    bytes.byteOffset + bytes.byteLength,
+  ) as ArrayBuffer;
+}
+
+export function fromModelMessageContent(
+  content: Content | Message["content"],
+): Message["content"] {
   if (typeof content === "string") {
     return content;
   }
@@ -584,6 +766,9 @@ export function fromModelMessageContent(content: Content): Message["content"] {
             toolCallId: part.toolCallId,
             toolName: part.toolName,
             providerExecuted: part.providerExecuted,
+            title: "title" in part ? part.title : undefined,
+            toolMetadata:
+              "toolMetadata" in part ? part.toolMetadata : undefined,
             ...metadata,
           } satisfies Infer<typeof vToolCallPart>;
         case "tool-result":
@@ -612,6 +797,14 @@ export function fromModelMessageContent(content: Content): Message["content"] {
             kind: part.kind,
             ...metadata,
           } satisfies Infer<typeof vCustomContentPart>;
+        case "redacted-reasoning":
+          return {
+            type: part.type,
+            data: part.data,
+            ...metadata,
+          } satisfies Infer<typeof vRedactedReasoningPart>;
+        case "source":
+          return part satisfies Infer<typeof vSourcePart>;
         case "tool-approval-request":
           return {
             type: part.type,
@@ -855,6 +1048,23 @@ function serializeToolResultOutput(
 function serializeToolResultContentPart(part: unknown): unknown {
   if (!isRecord(part) || typeof part.type !== "string") {
     throw new Error("Invalid AI SDK 7 tool-result content part");
+  }
+  if (
+    part.type === "media" ||
+    part.type === "file-data" ||
+    part.type === "image-data"
+  ) {
+    return serializeToolResultContentPart({
+      type: "file",
+      data: { type: "data", data: part.data },
+      mediaType: part.mediaType,
+      ...(part.type === "file-data" && typeof part.filename === "string"
+        ? { filename: part.filename }
+        : {}),
+      ...(part.type !== "media" && isRecord(part.providerOptions)
+        ? { providerOptions: part.providerOptions }
+        : {}),
+    });
   }
   if (part.type !== "file") return part;
   if (!isRecord(part.data) || typeof part.data.type !== "string") {

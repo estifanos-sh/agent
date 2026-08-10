@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import { createThread } from "../../client/threads.js";
+import type { MutationCtx } from "../../client/types.js";
 import type { GenericSchema, SchemaDefinition } from "convex/server";
 import { streamText } from "ai";
 import { components, initConvexTest } from "./setup.test.js";
@@ -184,6 +185,133 @@ describe("DeltaStreamer", () => {
       }
     });
   });
-  // TODO: test errors & aborted states
+  test("orders chunks that arrive during async materialization", async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    await t.run(async (ctx) => {
+      const batches: string[][] = [];
+      const streamer = new DeltaStreamer<string>(
+        components.agent,
+        ctx,
+        {
+          ...defaultTestOptions,
+          materialize: async (parts) => {
+            batches.push([...parts]);
+            if (batches.length === 1) await firstGate;
+            return { parts, fileRefs: [] };
+          },
+        },
+        { ...testMetadata, threadId },
+      );
+
+      await streamer.addParts(["A"]);
+      await streamer.addParts(["B"]);
+      const finishing = streamer.finish();
+      releaseFirst();
+      await finishing;
+
+      const deltas = await ctx.runQuery(components.agent.streams.listDeltas, {
+        threadId,
+        cursors: [{ streamId: streamer.streamId!, cursor: 0 }],
+      });
+      expect(batches).toEqual([["A"], ["B"]]);
+      expect(deltas).toMatchObject([
+        { start: 0, end: 1, parts: ["A"] },
+        { start: 1, end: 2, parts: ["B"] },
+      ]);
+    });
+  });
+  test("aborts the component stream when materialization fails", async () => {
+    await t.run(async (ctx) => {
+      let abortReason: string | undefined;
+      const streamer = new DeltaStreamer<string>(
+        components.agent,
+        ctx,
+        {
+          ...defaultTestOptions,
+          onAsyncAbort: async (reason) => {
+            abortReason = reason;
+          },
+          materialize: async () => {
+            throw new Error("materialization failed");
+          },
+        },
+        { ...testMetadata, threadId },
+      );
+
+      await streamer.addParts(["A"]);
+      await streamer.finish();
+
+      expect(abortReason).toBe("materialization failed");
+      expect(
+        await ctx.runQuery(components.agent.streams.list, {
+          threadId,
+          statuses: ["aborted"],
+        }),
+      ).toMatchObject([{ status: "aborted" }]);
+    });
+  });
+  test("honors a signal that was aborted before construction", async () => {
+    const abortController = new AbortController();
+    abortController.abort();
+
+    await t.run(async (ctx) => {
+      const streamer = new DeltaStreamer<string>(
+        components.agent,
+        ctx,
+        { ...defaultTestOptions, abortSignal: abortController.signal },
+        { ...testMetadata, threadId },
+      );
+
+      expect(streamer.abortController.signal.aborted).toBe(true);
+      await streamer.addParts(["ignored"]);
+      expect(streamer.streamId).toBeUndefined();
+    });
+  });
+  test("shares signal and fail cleanup while stream creation is in flight", async () => {
+    let resolveCreate!: (streamId: string) => void;
+    const creatingStream = new Promise<string>((resolve) => {
+      resolveCreate = resolve;
+    });
+    let resolveAbort!: () => void;
+    const abortingStream = new Promise<void>((resolve) => {
+      resolveAbort = resolve;
+    });
+    const runMutation = vi
+      .fn()
+      .mockImplementationOnce(() => creatingStream)
+      .mockImplementationOnce(() => abortingStream);
+    const abortController = new AbortController();
+    const streamer = new DeltaStreamer<string>(
+      components.agent,
+      { runMutation } as unknown as MutationCtx,
+      { ...defaultTestOptions, abortSignal: abortController.signal },
+      { ...testMetadata, threadId },
+    );
+
+    const streamId = streamer.getStreamId();
+    abortController.abort();
+    const failing = streamer.fail("creation failed");
+    let failSettled = false;
+    void failing.then(() => {
+      failSettled = true;
+    });
+    resolveCreate("stream-1");
+    await expect(streamId).resolves.toBe("stream-1");
+    await vi.waitFor(() => expect(runMutation).toHaveBeenCalledTimes(2));
+
+    expect(failSettled).toBe(false);
+    resolveAbort();
+    await failing;
+
+    expect(runMutation).toHaveBeenNthCalledWith(
+      2,
+      components.agent.streams.abort,
+      { streamId: "stream-1", reason: "abortSignal" },
+    );
+  });
   // TODO: test fetching partial stream data - syncStreams w/ cursors
 });

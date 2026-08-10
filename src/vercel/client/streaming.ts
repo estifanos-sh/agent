@@ -204,10 +204,17 @@ export class DeltaStreamer<T> {
     throttleMs: number;
     onAsyncAbort: (reason: string) => Promise<void>;
     compress: ((parts: T[]) => T[]) | null;
+    materialize:
+      | ((parts: T[]) => Promise<{
+          parts: T[];
+          fileRefs: Array<{ url: string; fileId: string }>;
+        }>)
+      | null;
   };
   #nextParts: T[] = [];
   #latestWrite: number = 0;
   #ongoingWrite: Promise<void> | undefined;
+  #abortPromise: Promise<void> | undefined;
   #cursor: number = 0;
   public abortController: AbortController;
   // When true, the stream will be finished externally (e.g., atomically via addMessages)
@@ -222,6 +229,10 @@ export class DeltaStreamer<T> {
       onAsyncAbort: (reason: string) => Promise<void>;
       abortSignal: AbortSignal | undefined;
       compress: ((parts: T[]) => T[]) | null;
+      materialize?: (parts: T[]) => Promise<{
+        parts: T[];
+        fileRefs: Array<{ url: string; fileId: string }>;
+      }>;
     },
     public readonly metadata: {
       threadId: string;
@@ -239,32 +250,23 @@ export class DeltaStreamer<T> {
       throttleMs: config.throttleMs ?? DEFAULT_STREAMING_OPTIONS.throttleMs,
       onAsyncAbort: config.onAsyncAbort,
       compress: config.compress,
+      materialize: config.materialize ?? null,
     };
     this.#nextParts = [];
     this.abortController = new AbortController();
     if (config.abortSignal) {
-      config.abortSignal.addEventListener("abort", async () => {
-        try {
-          if (this.abortController.signal.aborted) {
-            return;
-          }
-          this.abortController.abort();
-          // Wait for in-flight stream creation before trying to abort it
-          if (this.#creatingStreamIdPromise) {
-            await this.#creatingStreamIdPromise;
-          }
-          if (this.streamId) {
-            await this.#ongoingWrite;
-            await this.ctx.runMutation(this.component.streams.abort, {
-              streamId: this.streamId,
-              reason: "abortSignal",
-            });
-          }
-        } catch {
-          // Best-effort cleanup — the stream will be garbage-collected
-          // by the 10-minute timeout if this fails.
-        }
-      });
+      const abortFromSignal = () => {
+        void this.#abort("abortSignal").catch(() => {
+          // Best-effort signal cleanup — the stream timeout is the fallback.
+        });
+      };
+      if (config.abortSignal.aborted) {
+        abortFromSignal();
+      } else {
+        config.abortSignal.addEventListener("abort", abortFromSignal, {
+          once: true,
+        });
+      }
     }
   }
 
@@ -300,7 +302,7 @@ export class DeltaStreamer<T> {
       !this.#ongoingWrite &&
       Date.now() - this.#latestWrite >= this.config.throttleMs
     ) {
-      this.#ongoingWrite = this.#sendDelta();
+      void this.#startDrain();
     }
   }
 
@@ -312,7 +314,9 @@ export class DeltaStreamer<T> {
     // or if the stream was aborted (e.g., due to a failed delta write).
     // Aborted streams are cleaned up via streams.abort (called by the abort
     // signal handler), so we don't need to call finish() for them.
-    if (!this.#finishedExternally && !this.abortController.signal.aborted) {
+    if (this.abortController.signal.aborted) {
+      await this.#abortPromise;
+    } else if (!this.#finishedExternally) {
       await this.finish();
     }
   }
@@ -334,75 +338,140 @@ export class DeltaStreamer<T> {
     return this.getStreamId();
   }
 
-  async #sendDelta() {
-    if (this.abortController.signal.aborted) {
-      return;
-    }
-    const delta = this.#createDelta();
-    if (!delta) {
-      return;
-    }
-    this.#latestWrite = Date.now();
-    try {
-      const success = await this.ctx.runMutation(
-        this.component.streams.addDelta,
-        delta,
-      );
-      if (!success) {
-        // An in-flight #sendDelta started before markFinishedExternally()
-        // will get `success === false` because the stream row is already
-        // "finished". That's a benign late-write miss, not a failure —
-        // don't convert it into an abort.
-        if (this.#finishedExternally) {
+  #startDrain() {
+    if (this.#ongoingWrite) return this.#ongoingWrite;
+    const drain = this.#drainDeltas();
+    this.#ongoingWrite = drain;
+    void drain.finally(() => {
+      if (this.#ongoingWrite === drain) this.#ongoingWrite = undefined;
+    });
+    return drain;
+  }
+
+  async #drainDeltas() {
+    while (!this.abortController.signal.aborted) {
+      try {
+        const prepared = await this.#createDelta();
+        if (!prepared) return;
+        const success = await this.ctx.runMutation(
+          this.component.streams.addDelta,
+          prepared.delta,
+        );
+        if (!success) {
+          if (!this.#finishedExternally) await this.#abortDelta("async abort");
           return;
         }
-        await this.config.onAsyncAbort("async abort");
-        this.abortController.abort();
+        this.#nextParts.splice(0, prepared.partCount);
+        this.#cursor = prepared.end;
+        this.#latestWrite = Date.now();
+      } catch (error) {
+        await this.#abortDelta(
+          error instanceof Error ? error.message : "unknown error",
+        );
         return;
       }
-    } catch (e) {
-      await this.config.onAsyncAbort(
-        e instanceof Error ? e.message : "unknown error",
-      );
-      this.abortController.abort();
-      return;
-    }
-    // Now that we've sent the delta, check if we need to send another one.
-    if (
-      this.#nextParts.length > 0 &&
-      Date.now() - this.#latestWrite >= this.config.throttleMs
-    ) {
-      // We send again immediately with the accumulated deltas.
-      this.#ongoingWrite = this.#sendDelta();
-    } else {
-      this.#ongoingWrite = undefined;
+      if (
+        this.#nextParts.length === 0 ||
+        Date.now() - this.#latestWrite < this.config.throttleMs
+      ) {
+        return;
+      }
     }
   }
 
-  #createDelta(): StreamDelta | undefined {
+  async #createDelta(): Promise<
+    | {
+        delta: StreamDelta & {
+          fileRefs?: Array<{ url: string; fileId: string }>;
+        };
+        partCount: number;
+        end: number;
+      }
+    | undefined
+  > {
     if (this.#nextParts.length === 0) {
       return undefined;
     }
     const start = this.#cursor;
-    const end = start + this.#nextParts.length;
-    this.#cursor = end;
+    const pendingParts = [...this.#nextParts];
+    const end = start + pendingParts.length;
+    const materialized = this.config.materialize
+      ? await this.config.materialize(pendingParts)
+      : { parts: pendingParts, fileRefs: [] };
     const parts = this.config.compress
-      ? this.config.compress(this.#nextParts)
-      : this.#nextParts;
-    this.#nextParts = [];
+      ? this.config.compress(materialized.parts)
+      : materialized.parts;
     if (!this.streamId) {
       throw new Error("Creating a delta before the stream is created");
     }
-    return { streamId: this.streamId, start, end, parts };
+    return {
+      partCount: pendingParts.length,
+      end,
+      delta: {
+        streamId: this.streamId,
+        start,
+        end,
+        parts,
+        ...(materialized.fileRefs.length > 0
+          ? { fileRefs: materialized.fileRefs }
+          : {}),
+      },
+    };
+  }
+
+  async #abortDelta(reason: string) {
+    try {
+      await this.config.onAsyncAbort(reason);
+    } catch {
+      // The component stream still needs a terminal transition.
+    }
+    // If another caller owns cleanup, let this drain return so that cleanup
+    // can finish waiting for the in-flight write.
+    if (this.#abortPromise) return;
+    try {
+      await this.#abort(reason, false);
+    } catch {
+      // The stream timeout is the bounded cleanup fallback.
+    }
+  }
+
+  #abort(reason: string, waitForOngoingWrite = true): Promise<void> {
+    if (!this.#abortPromise) {
+      this.abortController.abort();
+      this.#abortPromise = this.#abortCreatedStream(
+        reason,
+        waitForOngoingWrite,
+      );
+    }
+    return this.#abortPromise;
+  }
+
+  async #abortCreatedStream(reason: string, waitForOngoingWrite: boolean) {
+    if (this.#creatingStreamIdPromise) {
+      this.streamId ??= await this.#creatingStreamIdPromise;
+    }
+    if (!this.streamId) return;
+    if (waitForOngoingWrite) await this.#ongoingWrite;
+    await this.ctx.runMutation(this.component.streams.abort, {
+      streamId: this.streamId,
+      reason,
+    });
   }
 
   public async finish() {
     if (!this.streamId) {
       return;
     }
-    await this.#ongoingWrite;
-    await this.#sendDelta(); // #sendDelta checks aborted internally
+    while (!this.abortController.signal.aborted) {
+      if (this.#ongoingWrite) {
+        await this.#ongoingWrite;
+        continue;
+      }
+      if (this.#nextParts.length === 0) break;
+      await this.#startDrain();
+    }
     if (this.abortController.signal.aborted) {
+      await this.#abortPromise;
       return;
     }
     await this.ctx.runMutation(this.component.streams.finish, {
@@ -411,18 +480,7 @@ export class DeltaStreamer<T> {
   }
 
   public async fail(reason: string) {
-    if (this.abortController.signal.aborted) {
-      return;
-    }
-    this.abortController.abort();
-    if (!this.streamId) {
-      return;
-    }
-    await this.#ongoingWrite;
-    await this.ctx.runMutation(this.component.streams.abort, {
-      streamId: this.streamId,
-      reason,
-    });
+    await this.#abort(reason);
   }
 }
 

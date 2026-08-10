@@ -4,6 +4,8 @@ import {
   serializeDataOrUrl,
   toModelMessageDataOrUrl,
   serializeMessage,
+  serializeMessages,
+  serializeOrThrow,
   serializeResponseMessages,
   toModelMessage,
   serializeContent,
@@ -14,11 +16,16 @@ import {
 } from "./mapping.js";
 import { api } from "../component/_generated/api.js";
 import type { AgentComponent, ActionCtx } from "./client/types.js";
-import { vMessage, vToolResultPart } from "../validators.js";
+import {
+  vMessage,
+  vToolResultPart,
+  type Message,
+} from "../validators.js";
 import fs from "fs";
 import path from "path";
 import type { SerializedContent } from "./mapping.js";
 import { validate } from "convex-helpers/validators";
+import { convertUint8ArrayToBase64 } from "@ai-sdk/provider-utils";
 import type {
   FilePart,
   ModelMessage,
@@ -361,6 +368,18 @@ describe("mapping", () => {
       },
       { type: "custom", kind: "provider.annotation" },
     ]);
+    const modelMessage = toModelMessage({
+      role: "assistant",
+      content,
+    } as Extract<Message, { role: "assistant" }>);
+    expect(modelMessage.content).toContainEqual({
+      type: "reasoning-file",
+      data: {
+        type: "url",
+        url: new URL("https://example.com/reasoning"),
+      },
+      mediaType: "text/plain",
+    });
     expect(
       (await serializeContent({} as ActionCtx, {} as AgentComponent, content))
         .content,
@@ -463,6 +482,428 @@ describe("mapping", () => {
     expect((serArr as { data: unknown }[])[0].data as string).toMatch(
       /^https?:\/\//,
     );
+  });
+
+  test("materializes only oversized canonical reasoning and tool-result files", async () => {
+    const largeBytes = new Uint8Array(65 * 1024).fill(7);
+    const largeBase64 = convertUint8ArrayToBase64(largeBytes);
+    const largeDataUrl = `data:application/octet-stream;base64,${largeBase64}`;
+    let storageCount = 0;
+    const ctx = {
+      runAction: async () => undefined,
+      runMutation: async (_fn: unknown, args: Record<string, unknown>) =>
+        "storageId" in args
+          ? {
+              fileId: `file-${String(args.storageId)}`,
+              storageId: args.storageId,
+            }
+          : null,
+      storage: {
+        store: async () => `storage-${++storageCount}`,
+        getUrl: async (storageId: string) => `https://example.com/${storageId}`,
+        delete: async () => undefined,
+      },
+    } as unknown as ActionCtx;
+    const component = {
+      files: { useExistingFile: {}, addFile: {} },
+    } as unknown as AgentComponent;
+    const input = [
+      {
+        type: "reasoning-file",
+        data: largeBase64,
+        mediaType: "application/octet-stream",
+      },
+      {
+        type: "tool-result",
+        toolCallId: "call-1",
+        toolName: "files",
+        output: {
+          type: "content",
+          value: [
+            {
+              type: "file",
+              data: { type: "data", data: largeBytes },
+              mediaType: "application/octet-stream",
+              filename: "large.bin",
+            },
+            {
+              type: "file",
+              data: { type: "text", text: "x".repeat(65 * 1024) },
+              mediaType: "text/plain",
+            },
+            {
+              type: "file",
+              data: { type: "data", data: new Uint8Array([1, 2]) },
+              mediaType: "application/octet-stream",
+            },
+            {
+              type: "file",
+              data: { type: "url", url: largeDataUrl },
+              mediaType: "application/octet-stream",
+            },
+            {
+              type: "file",
+              data: { type: "url", url: "https://example.com/remote" },
+              mediaType: "application/pdf",
+            },
+          ],
+        },
+      },
+    ] as Parameters<typeof serializeContent>[2];
+
+    const { content, fileIds } = await serializeContent(ctx, component, input);
+    const serialized = content as Array<Record<string, unknown>>;
+    const toolOutput = serialized[1]!.output as {
+      value: Array<Record<string, unknown>>;
+    };
+
+    expect(serialized[0]).toMatchObject({
+      type: "reasoning-file",
+      url: expect.stringMatching(/^https:\/\/example\.com\/storage-/),
+    });
+    expect(toolOutput.value.slice(0, 2)).toMatchObject([
+      { type: "file", data: { type: "url", url: expect.any(String) } },
+      { type: "file", data: { type: "url", url: expect.any(String) } },
+    ]);
+    expect(toolOutput.value[2]).toMatchObject({
+      type: "file",
+      data: { type: "data", data: expect.any(ArrayBuffer) },
+    });
+    expect(toolOutput.value.slice(3)).toMatchObject([
+      { type: "file", data: { type: "url", url: expect.any(String) } },
+      {
+        type: "file",
+        data: { type: "url", url: "https://example.com/remote" },
+      },
+    ]);
+    expect(fileIds).toHaveLength(4);
+    expect(storageCount).toBe(4);
+  });
+
+  test("materializes every oversized inline image and file encoding", async () => {
+    const bytes = new Uint8Array(65 * 1024).fill(7);
+    const base64 = convertUint8ArrayToBase64(bytes);
+    const stored: Array<{ filename?: string }> = [];
+    const ctx = {
+      runAction: async () => undefined,
+      runMutation: async (_fn: unknown, args: Record<string, unknown>) => {
+        if (!("storageId" in args)) return null;
+        stored.push({ filename: args.filename as string | undefined });
+        return { fileId: `file-${stored.length}`, storageId: args.storageId };
+      },
+      storage: {
+        store: async () => `storage-${stored.length + 1}`,
+        getUrl: async (storageId: string) => `https://example.com/${storageId}`,
+        delete: async () => undefined,
+      },
+    } as unknown as ActionCtx;
+    const component = {
+      files: { useExistingFile: {}, addFile: {} },
+    } as unknown as AgentComponent;
+    const { content, fileIds } = await serializeContent(ctx, component, [
+      {
+        type: "image",
+        image: bytes,
+        mediaType: "image/png",
+      },
+      {
+        type: "file",
+        data: base64,
+        filename: "base64.bin",
+        mediaType: "application/octet-stream",
+      },
+      {
+        type: "file",
+        data: `data:application/octet-stream;base64,${base64}`,
+        filename: "data-url.bin",
+        mediaType: "application/octet-stream",
+      },
+      {
+        type: "file",
+        data: { type: "data", data: base64 },
+        filename: "tagged-data.bin",
+        mediaType: "application/octet-stream",
+      },
+      {
+        type: "file",
+        data: { type: "text", text: "x".repeat(65 * 1024) },
+        filename: "tagged-text.txt",
+        mediaType: "text/plain",
+      },
+    ] as Parameters<typeof serializeContent>[2]);
+
+    expect(content).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ image: expect.stringMatching(/^https:/) }),
+        ...Array.from({ length: 4 }, () =>
+          expect.objectContaining({ data: expect.stringMatching(/^https:/) }),
+        ),
+      ]),
+    );
+    expect(fileIds).toHaveLength(5);
+    expect(stored.map(({ filename }) => filename ?? "").sort()).toEqual(
+      [
+        "",
+        "base64.bin",
+        "data-url.bin",
+        "tagged-data.bin",
+        "tagged-text.txt",
+      ].sort(),
+    );
+  });
+
+  test("serializeOrThrow rejects every oversized durable file surface", async () => {
+    const base64 = convertUint8ArrayToBase64(new Uint8Array(65 * 1024));
+    const messages = [
+      {
+        role: "user",
+        content: [
+          {
+            type: "file",
+            data: { type: "data", data: base64 },
+            mediaType: "application/octet-stream",
+          },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "reasoning-file",
+            data: { type: "data", data: base64 },
+            mediaType: "application/octet-stream",
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call-1",
+            toolName: "download",
+            output: {
+              type: "content",
+              value: [
+                {
+                  type: "file",
+                  data: { type: "text", text: "x".repeat(65 * 1024) },
+                  mediaType: "text/plain",
+                },
+              ],
+            },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call-url",
+            toolName: "download",
+            output: {
+              type: "content",
+              value: [
+                {
+                  type: "file",
+                  data: {
+                    type: "url",
+                    url: `data:application/octet-stream;base64,${base64}`,
+                  },
+                  mediaType: "application/octet-stream",
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ] as ModelMessage[];
+    for (const message of messages) {
+      await expect(serializeOrThrow(message)).rejects.toThrow(
+        "save a file that's too large in a mutation / workflow",
+      );
+    }
+  });
+
+  test("materializes and rejects persisted reasoning-file data URLs", async () => {
+    const dataUrl = `data:application/octet-stream;base64,${convertUint8ArrayToBase64(new Uint8Array(65 * 1024))}`;
+    const reasoningFile = {
+      type: "reasoning-file" as const,
+      url: dataUrl,
+      mediaType: "application/octet-stream",
+    };
+    await expect(
+      serializeOrThrow({
+        role: "assistant",
+        content: [reasoningFile],
+      } as unknown as ModelMessage),
+    ).rejects.toThrow("save a file that's too large in a mutation / workflow");
+
+    const ctx = {
+      runAction: async () => undefined,
+      runMutation: async (_fn: unknown, args: Record<string, unknown>) =>
+        "storageId" in args
+          ? { fileId: "reasoning-file", storageId: args.storageId }
+          : null,
+      storage: {
+        store: async () => "reasoning-storage",
+        getUrl: async () => "https://example.com/reasoning",
+        delete: async () => undefined,
+      },
+    } as unknown as ActionCtx;
+    const { content, fileIds } = await serializeContent(
+      ctx,
+      { files: { useExistingFile: {}, addFile: {} } } as AgentComponent,
+      [reasoningFile] as Parameters<typeof serializeContent>[2],
+    );
+    expect(content).toEqual([
+      {
+        type: "reasoning-file",
+        url: "https://example.com/reasoning",
+        mediaType: "application/octet-stream",
+      },
+    ]);
+    expect(fileIds).toEqual(["reasoning-file"]);
+  });
+
+  test.each([
+    ["media", "image/png", undefined],
+    ["file-data", "application/pdf", "report.pdf"],
+    ["image-data", "image/jpeg", undefined],
+  ] as const)(
+    "normalizes and materializes oversized legacy %s tool output",
+    async (type, mediaType, filename) => {
+      const data = convertUint8ArrayToBase64(new Uint8Array(65 * 1024));
+      let storedFilename: string | undefined;
+      const ctx = {
+        runAction: async () => undefined,
+        runMutation: async (_fn: unknown, args: Record<string, unknown>) => {
+          if (!("storageId" in args)) return null;
+          storedFilename = args.filename as string | undefined;
+          return { fileId: "legacy-file", storageId: args.storageId };
+        },
+        storage: {
+          store: async () => "legacy-storage",
+          getUrl: async () => "https://example.com/legacy",
+          delete: async () => undefined,
+        },
+      } as unknown as ActionCtx;
+      const { content, fileIds } = await serializeContent(
+        ctx,
+        { files: { useExistingFile: {}, addFile: {} } } as AgentComponent,
+        [
+          {
+            type: "tool-result",
+            toolCallId: "call-1",
+            toolName: "download",
+            output: {
+              type: "content",
+              value: [{ type, data, mediaType, filename }],
+            },
+          },
+        ] as Parameters<typeof serializeContent>[2],
+      );
+      expect(content).toMatchObject([
+        {
+          output: {
+            type: "content",
+            value: [
+              {
+                type: "file",
+                data: { type: "url", url: "https://example.com/legacy" },
+                mediaType,
+              },
+            ],
+          },
+        },
+      ]);
+      expect(fileIds).toEqual(["legacy-file"]);
+      expect(storedFilename).toBe(filename);
+    },
+  );
+
+  test("validates a batch before materializing its first file", async () => {
+    let stores = 0;
+    const ctx = {
+      runAction: async () => undefined,
+      runMutation: async () => ({
+        fileId: "file-1",
+        storageId: "storage-1",
+      }),
+      storage: {
+        store: async () => {
+          stores++;
+          return "storage-1";
+        },
+        getUrl: async () => "https://example.com/storage-1",
+        delete: async () => undefined,
+      },
+    } as unknown as ActionCtx;
+    await expect(
+      serializeMessages(ctx, api as unknown as AgentComponent, [
+        {
+          role: "user",
+          content: [
+            {
+              type: "file",
+              data: new Uint8Array(65 * 1024),
+              mediaType: "application/octet-stream",
+            },
+          ],
+        },
+        {
+          role: "assistant",
+          content: [{ type: "future-content" }],
+        } as unknown as ModelMessage,
+      ]),
+    ).rejects.toThrow('unsupported content part type "future-content"');
+    expect(stores).toBe(0);
+  });
+
+  test("validation preserves persisted provider content metadata", async () => {
+    const message = {
+      role: "assistant" as const,
+      content: [
+        {
+          type: "tool-call" as const,
+          toolCallId: "call-1",
+          toolName: "lookup",
+          input: {},
+          title: "Lookup",
+          toolMetadata: { category: "search" },
+        },
+        {
+          type: "redacted-reasoning" as const,
+          data: "encrypted",
+        },
+        {
+          type: "reasoning" as const,
+          text: "private",
+          signature: "signed",
+        },
+        {
+          type: "tool-result" as const,
+          toolCallId: "provider-call",
+          toolName: "search",
+          providerExecuted: true,
+          output: { type: "text" as const, value: "found" },
+        },
+        {
+          type: "source" as const,
+          sourceType: "url" as const,
+          id: "source-1",
+          url: "https://example.com/source",
+          title: "Source",
+        },
+      ],
+    };
+    const { message: persisted } = await serializeMessage(
+      {} as ActionCtx,
+      {} as AgentComponent,
+      message,
+    );
+    expect(persisted).toMatchObject(message);
   });
 
   test("sanity: fileIds are not returned for small files", async () => {
@@ -781,6 +1222,47 @@ describe("mapping", () => {
       expect(contentTypes(res.messages[1].message)).toEqual(["tool-call"]);
       expect(res.messages[2].message.role).toBe("tool");
       expect(contentTypes(res.messages[2].message)).toEqual(["tool-result"]);
+    });
+
+    test("validates step metadata before materializing response files", async () => {
+      let stores = 0;
+      const storageCtx = {
+        ...ctx,
+        storage: {
+          ...ctx.storage,
+          store: async () => {
+            stores++;
+            return "storageId";
+          },
+        },
+      } as unknown as ActionCtx;
+      const messages: ModelMessage[] = [
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "file",
+              data: new Uint8Array(65 * 1024),
+              mediaType: "application/octet-stream",
+            },
+          ],
+        },
+      ];
+      const step = {
+        ...makeStep(messages),
+        finishReason: "invalid-finish-reason",
+      } as unknown as StepResult<ToolSet>;
+
+      await expect(
+        serializeResponseMessages(
+          storageCtx,
+          component,
+          step,
+          undefined,
+          messages,
+        ),
+      ).rejects.toThrow();
+      expect(stores).toBe(0);
     });
   });
 

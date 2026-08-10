@@ -5,8 +5,12 @@ import {
   type Message,
   type MessageEmbeddings,
   type MessageWithMetadata,
+  vMessageWithMetadata,
 } from "../../validators.js";
-import { serializeMessage } from "../mapping.js";
+import {
+  serializeMessages,
+  validateMessageForPersistence,
+} from "../mapping.js";
 import { toUIMessages, type UIMessage } from "../UIMessages.js";
 import {
   listMessages,
@@ -18,6 +22,7 @@ import type {
   QueryCtx,
   ActionCtx,
 } from "./types.js";
+import { parse } from "convex-helpers/validators";
 
 export { listMessages } from "../../client/messages.js";
 
@@ -78,9 +83,13 @@ export async function saveMessages(
     agentName?: string;
   },
 ): Promise<{ messages: MessageDoc[] }> {
-  const serialized = await Promise.all(
-    args.messages.map((message) => serializeMessage(ctx, component, message)),
+  args.messages.forEach((message, index) =>
+    parse(vMessageWithMetadata, {
+      ...args.metadata?.[index],
+      message: validateMessageForPersistence(message),
+    }),
   );
+  const serialized = await serializeMessages(ctx, component, args.messages);
   return saveCanonicalMessages(ctx, component, {
     threadId: args.threadId,
     userId: args.userId ?? undefined,

@@ -40,7 +40,11 @@ import {
   vVectorId,
 } from "./vector/tables.js";
 import { changeRefcount } from "./files.js";
-import { getStreamingMessagesWithMetadata, finishHandler } from "./streams.js";
+import {
+  getStreamingMessagesWithMetadata,
+  finishHandler,
+  releaseStreamFileOwnershipByIds,
+} from "./streams.js";
 import { partial } from "convex-helpers/validators";
 
 function publicMessage(message: Doc<"messages">): MessageDoc {
@@ -65,17 +69,14 @@ export const deleteByIds = mutation({
   args: { messageIds: v.array(v.id("messages")) },
   returns: v.array(v.id("messages")),
   handler: async (ctx, args) => {
-    const deletedMessageIds = await Promise.all(
-      args.messageIds.map(async (id) => {
-        const message = await ctx.db.get("messages", id);
-        if (message) {
-          await deleteMessage(ctx, message);
-          return id;
-        }
-        return null;
-      }),
-    );
-    return deletedMessageIds.filter((id) => id !== null);
+    const deletedMessageIds: Id<"messages">[] = [];
+    for (const id of new Set(args.messageIds)) {
+      const message = await ctx.db.get("messages", id);
+      if (!message) continue;
+      await deleteMessage(ctx, message);
+      deletedMessageIds.push(id);
+    }
+    return deletedMessageIds;
   },
 });
 
@@ -140,7 +141,11 @@ export const deleteByOrder = mutation({
         upperBoundInclusive: false,
       })
       .take(64);
-    await Promise.all(messages.map((m) => deleteMessage(ctx, m)));
+    // These transitions may touch the same file. Keep their reads and writes
+    // ordered so each decrement observes the prior one.
+    for (const message of messages) {
+      await deleteMessage(ctx, message);
+    }
     return {
       isDone: messages.length < 64,
       lastOrder: messages.at(-1)?.order,
@@ -290,13 +295,11 @@ async function addMessagesHandler(
         messageDoc.status = "failed";
         messageDoc.error = error;
       }
-      if (message.fileIds) {
-        await changeRefcount(
-          ctx,
-          pendingMessage.fileIds ?? [],
-          message.fileIds,
-        );
-      }
+      await changeRefcount(
+        ctx,
+        pendingMessage.fileIds ?? [],
+        message.fileIds ?? [],
+      );
       await ctx.db.replace("messages", pendingMessage._id, {
         ...messageDoc,
         order: pendingMessage.order,
@@ -334,7 +337,10 @@ async function addMessagesHandler(
   // Atomically finish the stream if requested, preventing UI flickering
   // from separate mutations for message save and stream finish (issue #181).
   if (finishStreamId) {
-    await finishHandler(ctx, { streamId: finishStreamId });
+    await finishHandler(ctx, {
+      streamId: finishStreamId,
+      releaseFileOwnership: true,
+    });
   }
   return { messages: toReturn.map(publicMessage) };
 }
@@ -409,7 +415,7 @@ export const finalizeMessage = mutation({
     }
     // See if we can add any in-progress data
     if (!message.message?.content.length) {
-      const { messages, materializationFailures } =
+      const { messages, materializationFailures, streamsToRelease } =
         await getStreamingMessagesWithMetadata(ctx, message, result);
       if (materializationFailures.length > 0) {
         console.error(
@@ -433,6 +439,7 @@ export const finalizeMessage = mutation({
           userId: message.userId,
           embeddings: undefined,
         });
+        await releaseStreamFileOwnershipByIds(ctx, streamsToRelease);
         return;
       }
     }
@@ -551,48 +558,42 @@ export const cloneMessageBatch = internalMutation({
             ["order", "stepOrder"],
           ).collect();
 
-    await Promise.all(
-      result.page
-        .filter(
-          (m) =>
-            !existing.some(
-              (e) => e.order === m.order && e.stepOrder === m.stepOrder,
-            ),
-        )
-        .map(async (m) => {
-          // update file refs
-          if (m.fileIds) {
-            await changeRefcount(ctx, [], m.fileIds);
-          }
-          let embeddingId: VectorTableId | undefined = undefined;
-          if (m.embeddingId) {
-            const { tableName } = getVectorIdInfo(ctx, m.embeddingId);
-            const vector = await ctx.db.get(tableName, m.embeddingId);
-            assert(vector, `Vector ${m.embeddingId} not found`);
-            const dimension = vector.vector.length;
-            validateVectorDimension(dimension);
-            embeddingId = await insertVector(ctx, dimension, {
-              ...pick(vector, ["model", "table", "vector"]),
-              userId: args.copyUserIdForVectorSearch
-                ? vector.userId
-                : undefined,
-              threadId: args.targetThreadId,
-            });
-          }
-          await ctx.db.insert("messages", {
-            ...omit(m, [
-              "_id",
-              "_creationTime",
-              "threadId",
-              "order",
-              "embeddingId",
-            ]),
-            embeddingId,
-            threadId: args.targetThreadId,
-            order: orderOffset + m.order,
-          });
-        }),
-    );
+    for (const m of result.page.filter(
+      (m) =>
+        !existing.some(
+          (e) => e.order === m.order && e.stepOrder === m.stepOrder,
+        ),
+    )) {
+      // update file refs
+      if (m.fileIds) {
+        await changeRefcount(ctx, [], m.fileIds);
+      }
+      let embeddingId: VectorTableId | undefined = undefined;
+      if (m.embeddingId) {
+        const { tableName } = getVectorIdInfo(ctx, m.embeddingId);
+        const vector = await ctx.db.get(tableName, m.embeddingId);
+        assert(vector, `Vector ${m.embeddingId} not found`);
+        const dimension = vector.vector.length;
+        validateVectorDimension(dimension);
+        embeddingId = await insertVector(ctx, dimension, {
+          ...pick(vector, ["model", "table", "vector"]),
+          userId: args.copyUserIdForVectorSearch ? vector.userId : undefined,
+          threadId: args.targetThreadId,
+        });
+      }
+      await ctx.db.insert("messages", {
+        ...omit(m, [
+          "_id",
+          "_creationTime",
+          "threadId",
+          "order",
+          "embeddingId",
+        ]),
+        embeddingId,
+        threadId: args.targetThreadId,
+        order: orderOffset + m.order,
+      });
+    }
     return {
       numCopied: result.page.length,
       continueCursor: result.continueCursor,
