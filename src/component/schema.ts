@@ -81,7 +81,69 @@ export const schema = defineSchema({
       filterFields: ["userId", "threadId"],
     })
     // Allows finding messages by vector embedding id
-    .index("embeddingId_threadId", ["embeddingId", "threadId"]),
+    .index("embeddingId_threadId", ["embeddingId", "threadId"])
+    .index("threadId_status_order_stepOrder", [
+      "threadId",
+      "status",
+      "order",
+      "stepOrder",
+    ]),
+
+  runs: defineTable({
+    threadId: v.id("threads"),
+    idempotencyKey: v.string(),
+    status: v.union(
+      v.literal("queued"),
+      v.literal("running"),
+      v.literal("completed"),
+      v.literal("failed"),
+      v.literal("canceled"),
+    ),
+    promptMessageId: v.id("messages"),
+    activeGenerationId: v.optional(v.id("generations")),
+    finalMessageId: v.optional(v.id("messages")),
+    cancelRequested: v.boolean(),
+    agentName: v.string(),
+    error: v.optional(v.string()),
+  })
+    .index("threadId_idempotencyKey", ["threadId", "idempotencyKey"])
+    .index("threadId", ["threadId"]),
+
+  generations: defineTable({
+    runId: v.id("runs"),
+    inputId: v.id("generationInputs"),
+    sequence: v.number(),
+    status: v.union(
+      v.literal("queued"),
+      v.literal("dispatching"),
+      v.literal("outcome_unknown"),
+      v.literal("output_ready"),
+      v.literal("completed"),
+      v.literal("failed"),
+      v.literal("input_changed"),
+      v.literal("canceled"),
+    ),
+    modelHandle: v.string(),
+    modelRevision: v.string(),
+    modelConfig: v.any(),
+    fence: v.number(),
+    attempt: v.number(),
+    leaseExpiresAt: v.optional(v.number()),
+    output: v.optional(v.any()),
+    outputDigest: v.optional(v.string()),
+    error: v.optional(v.string()),
+  }).index("runId_sequence", ["runId", "sequence"]),
+
+  generationInputs: defineTable({
+    threadId: v.id("threads"),
+    throughMessageId: v.id("messages"),
+    throughOrder: v.number(),
+    throughStepOrder: v.number(),
+    messageCount: v.number(),
+    messageDigest: v.string(),
+    selectionVersion: v.literal("thread-through/v1"),
+    selectionLimit: v.number(),
+  }),
 
   // Status: if it's done, it's deleted, then deltas are vacuumed
   streamingMessages: defineTable({
