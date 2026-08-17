@@ -1,40 +1,42 @@
 # Developing guide
 
-## Running locally
+> **Agent 2.0 alpha:** default checks cover all retained `src/` code, including
+> the temporary V1 component stream compatibility surface. The existing V1
+> example remains frozen while later slices migrate its UI and integrations.
+
+## Install
 
 ```sh
-npm i
-npm run dev
+pnpm install
 ```
 
-## Testing
+## Verify
 
 ```sh
-npm run clean
-npm run build
-npm run typecheck
-npm run lint
-npm run test
+vp run typecheck # all retained src/ code; frozen example is excluded
+vp run test      # Run runtime plus component/stream compatibility regressions
+vp run lint
+vp run build
 ```
 
-## Deploying
+Run `pnpm run build:codegen` after changing component APIs. Routine validation
+does not start a development server.
 
 ### Building a one-off package
 
 ```sh
-npm run clean
-npm ci
+pnpm run build:clean
 npm pack
 ```
 
 ### Deploying a new version
 
 ```sh
-npm run release
+pnpm run release
 ```
 
 or for alpha release:
 
 ```sh
-npm run alpha
+pnpm run alpha
 ```

@@ -1,4 +1,40 @@
-# Migration Guide: v0.6.x to v0.7.0 (AI SDK v7)
+# Migrating to Agent v2
+
+Agent 2.0 replaces the public API with a durable Run model. Existing stored
+threads and messages remain readable. V1 generation, streaming, tool, React,
+and HTTP exports are intentionally absent from this alpha.
+
+The component temporarily retains V1 stream producer, reader, and cleanup
+addresses so persisted streams can continue and clean up safely. They are not
+root/package entrypoints or the Agent Run runtime, and a dedicated
+`@convex-dev/stream` slice will replace them.
+
+Use the PR package preview for `@convex-dev/agent`, and install the supported
+peer versions:
+
+```sh
+pnpm add ai convex@^1.32.0 convex-helpers@^0.1.114
+```
+
+Register the component in `convex/convex.config.ts`, define an `Agent` with a
+registered model action and revisioned configuration, then call
+`agent.runs.start` from an authorized mutation. The action receives canonical
+stored Messages and returns one of three durable outcomes:
+
+- `success` supplies the assistant message to commit;
+- `known_failure` proves no provider call occurred; or
+- `outcome_unknown` means a call may have occurred and requires attention.
+
+`agent.runs.get`, `agent.runs.getGeneration`, and `agent.messages.list` expose
+the Run and canonical messages. `recentMessages` defaults to 100 and accepts
+an integer from 1 through 256.
+
+## Historical V1 migration notes
+
+The remainder of this document is retained for users maintaining a V1
+application. It does not describe the Agent 2.0 alpha API.
+
+## Migration Guide: v0.6.x to v0.7.0 (AI SDK v7)
 
 `@convex-dev/agent` v0.7 uses AI SDK 7 at runtime. Existing messages saved by
 v0.6 remain readable; applications must update their AI SDK runtime and

@@ -1,8 +1,20 @@
-/// <reference types="vite/client" />
 import type { TestConvex } from "convex-test";
 import type { GenericSchema, SchemaDefinition } from "convex/server";
 import schema from "./component/schema.js";
-const modules = import.meta.glob("./component/**/*.ts");
+
+const modules = {
+  "./component/_generated/api.js": () => import("./component/_generated/api.js"),
+  "./component/apiKeys.js": () => import("./component/apiKeys.js"),
+  "./component/files.js": () => import("./component/files.js"),
+  "./component/messages.js": () => import("./component/messages.js"),
+  "./component/runs.js": () => import("./component/runs.js"),
+  "./component/streams.js": () => import("./component/streams.js"),
+  "./component/threadLifecycle.js": () =>
+    import("./component/threadLifecycle.js"),
+  "./component/threads.js": () => import("./component/threads.js"),
+  "./component/users.js": () => import("./component/users.js"),
+  "./component/vector/index.js": () => import("./component/vector/index.js"),
+};
 
 /**
  * Register the component with the test convex instance.

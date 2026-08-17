@@ -9,6 +9,7 @@ import { initConvexTest } from "./setup.test.js";
 import { digest } from "./runs.js";
 import { v } from "convex/values";
 import { vMessage } from "../validators.js";
+import { Agent } from "../index.js";
 
 const vModelInputMessage = v.object({
   id: v.string(),
@@ -69,6 +70,54 @@ async function setup() {
 }
 
 describe("v2 durable runs", () => {
+  test("the public Agent starts a typed durable Run", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, { userId: "u1" });
+    const agent = new Agent(api as never, {
+      name: "support",
+      model: makeFunctionReference("runs.test:testModel") as never,
+      modelConfig: {
+        revision: "support/v1",
+        validator: v.object({ prefix: v.string() }),
+        value: { prefix: "public: " },
+      },
+      recentMessages: 7,
+    });
+
+    const run = await t.run((ctx) =>
+      agent.runs.start(ctx as never, {
+        threadId: thread._id,
+        idempotencyKey: "public-api",
+        message: { role: "user", content: "hello" },
+      }),
+    );
+
+    expect(run).toMatchObject({ status: "queued", agentName: "support" });
+    expect(
+      await t.run((ctx) =>
+        agent.runs.getGeneration(ctx as never, {
+          generationId: run.activeGenerationId!,
+        }),
+      ),
+    ).toMatchObject({
+      status: "queued",
+      modelRevision: "support/v1",
+      sequence: 0,
+    });
+    expect(
+      await t.run(async (ctx) => {
+        const generation = await ctx.db.get(
+          "generations",
+          run.activeGenerationId! as Id<"generations">,
+        );
+        return (
+          generation &&
+          (await ctx.db.get("generationInputs", generation.inputId))
+        );
+      }),
+    ).toMatchObject({ selectionLimit: 7 });
+  });
+
   test("start accepts only a user prompt at the generated API boundary", async () => {
     const { t, args } = await setup();
     await expect(
