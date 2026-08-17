@@ -3,6 +3,7 @@
 import { convexTest } from "convex-test";
 import { describe, expect, test, vi } from "vitest";
 import { api, internal } from "./_generated/api.js";
+import { createFunctionHandle, makeFunctionReference } from "convex/server";
 import type { Id } from "./_generated/dataModel.js";
 import schema from "./schema.js";
 import { modules } from "./setup.test.js";
@@ -178,6 +179,114 @@ describe("users", () => {
 
     // Reset to normal timers
     vi.useRealTimers();
+  });
+
+  test("user deletion tombstones a selected thread before its dependent sweep", async () => {
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {
+      userId: "atomic-user-tombstone",
+    });
+
+    await t.mutation(internal.users._deletePageForUserId, {
+      userId: "atomic-user-tombstone",
+      messagesCursor: null,
+      threadsCursor: null,
+      threadInProgress: null,
+      streamsInProgress: false,
+      runsInProgress: false,
+    });
+
+    await t.run(async (ctx) => {
+      expect(await ctx.db.get("threads", thread._id as Id<"threads">)).toMatchObject({
+        deleting: true,
+      });
+    });
+  });
+
+  test("user deletion re-sweeps legacy children before removing a thread", async () => {
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {
+      userId: "resweep-user",
+    });
+    await t.mutation(api.messages.addMessages, {
+      threadId: thread._id as Id<"threads">,
+      messages: [{ message: { role: "user", content: "first" } }],
+    });
+    const first = await t.mutation(internal.users._deletePageForUserId, {
+      userId: "resweep-user",
+      messagesCursor: null,
+      threadsCursor: null,
+      threadInProgress: null,
+      streamsInProgress: false,
+      runsInProgress: false,
+    });
+    await t.run((ctx) =>
+      ctx.db.insert("messages", {
+        threadId: thread._id as Id<"threads">,
+        userId: "resweep-user",
+        order: 1,
+        stepOrder: 0,
+        status: "success",
+        tool: false,
+        text: "legacy",
+        message: { role: "user", content: "legacy" },
+      }),
+    );
+    const second = await t.mutation(internal.users._deletePageForUserId, {
+      userId: "resweep-user",
+      messagesCursor: first.messagesCursor,
+      threadsCursor: first.threadsCursor,
+      threadInProgress: first.threadInProgress,
+      streamsInProgress: first.streamsInProgress,
+      runsInProgress: first.runsInProgress,
+      runsRunId: first.runsRunId,
+      streamOrder: first.streamOrder,
+      deltaCursor: first.deltaCursor,
+    });
+    expect(second.threadInProgress).toBe(thread._id);
+    expect(
+      await t.query(api.threads.getThread, {
+        threadId: thread._id as Id<"threads">,
+      }),
+    ).not.toBeNull();
+    await t.action(api.users.deleteAllForUserId, { userId: "resweep-user" });
+    expect(
+      await t.query(api.threads.getThread, {
+        threadId: thread._id as Id<"threads">,
+      }),
+    ).toBeNull();
+  });
+
+  test("an old continuation enters the Run phase when its marker is absent", async () => {
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {
+      userId: "legacy-run-continuation",
+    });
+    const model = makeFunctionReference<"action">("runs.test:testModel");
+    const handle = await t.run(() => createFunctionHandle(model));
+    const run = await t.mutation(api.runs.start, {
+      threadId: thread._id as Id<"threads">,
+      idempotencyKey: "legacy-continuation-run",
+      agentName: "test",
+      message: { role: "user", content: "hello" },
+      modelHandle: handle,
+      modelRevision: "test/v1",
+      modelConfig: {},
+      selectionLimit: 10,
+    });
+
+    const result = await t.mutation(internal.users._deletePageForUserId, {
+      userId: "legacy-run-continuation",
+      messagesCursor: null,
+      threadsCursor: null,
+      threadInProgress: thread._id as Id<"threads">,
+      streamsInProgress: false,
+      // A continuation persisted before v2 has no runsInProgress field.
+    });
+
+    expect(result.runsInProgress).toBe(true);
+    expect(result.runsRunId).toBe(run._id);
+    expect(await t.query(api.runs.get, { runId: run._id })).not.toBeNull();
   });
 
   test("deletePageForUserId handles messages phase correctly", async () => {

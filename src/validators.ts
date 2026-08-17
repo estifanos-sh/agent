@@ -548,6 +548,28 @@ export const vMessageWithMetadataInternal = v.object({
 export type MessageWithMetadataInternal = Infer<
   typeof vMessageWithMetadataInternal
 >;
+/**
+ * Provider output that is safe to materialize as a canonical assistant
+ * message.  This deliberately excludes the broad message status/error
+ * fields: a Run completion may not create a failed Message.
+ */
+export const vSuccessfulAssistantMessageWithMetadataInternal = v.object({
+  message: vAssistantMessage,
+  text: v.optional(v.string()),
+  fileIds: v.optional(v.array(v.id("files"))),
+  finishReason: v.optional(vFinishReason),
+  model: v.optional(v.string()),
+  provider: v.optional(v.string()),
+  providerMetadata,
+  sources: v.optional(v.array(vSource)),
+  reasoning: v.optional(v.string()),
+  reasoningDetails: v.optional(vReasoningDetails),
+  usage: v.optional(vUsage),
+  warnings: v.optional(v.array(vLanguageModelCallWarning)),
+});
+export type SuccessfulAssistantMessageWithMetadataInternal = Infer<
+  typeof vSuccessfulAssistantMessageWithMetadataInternal
+>;
 export const vMessageWithMetadata = v.object({
   ...vMessageWithMetadataInternal.fields,
   fileIds: v.optional(v.array(v.string())),

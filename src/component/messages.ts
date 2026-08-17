@@ -4,7 +4,7 @@ import {
   paginationOptsValidator,
   type WithoutSystemFields,
 } from "convex/server";
-import type { ObjectType } from "convex/values";
+import { getDocumentSize, type ObjectType, type Value } from "convex/values";
 import {
   DEFAULT_MESSAGE_RANGE,
   DEFAULT_RECENT_MESSAGES,
@@ -17,6 +17,7 @@ import {
   vMessageEmbeddingsWithDimension,
   vMessageStatus,
   vMessageWithMetadataInternal,
+  type SuccessfulAssistantMessageWithMetadataInternal,
   vPaginationResult,
   type MessageDoc,
 } from "../validators.js";
@@ -45,6 +46,7 @@ import {
   finishHandler,
   releaseStreamFileOwnershipByIds,
 } from "./streams.js";
+import { activeThread } from "./threadLifecycle.js";
 import { partial } from "convex-helpers/validators";
 
 function publicMessage(message: Doc<"messages">): MessageDoc {
@@ -63,6 +65,67 @@ export async function deleteMessage(
   if (messageDoc.fileIds) {
     await changeRefcount(ctx, messageDoc.fileIds, []);
   }
+}
+
+/** Convex rejects documents above this documented per-document limit. */
+export const MAX_CONVEX_DOCUMENT_BYTES = 1024 * 1024;
+
+export function isConvexDocumentTooLarge(bytes: number) {
+  return bytes >= MAX_CONVEX_DOCUMENT_BYTES;
+}
+
+/**
+ * A deterministic materialization failure. Unlike a transport or transaction
+ * failure, retrying with the same canonical message can never make it fit.
+ */
+export class MessageDocumentTooLargeError extends Error {
+  constructor(readonly bytes: number) {
+    super(
+      `Message exceeds Convex's ${MAX_CONVEX_DOCUMENT_BYTES} byte document limit (${bytes} bytes)`,
+    );
+    this.name = "MessageDocumentTooLargeError";
+  }
+}
+
+/**
+ * Keep the preflight beside canonical Message materialization rather than
+ * teaching individual producers (streams, Runs, or adapters) their own size
+ * heuristics. `getDocumentSize` includes the system fields added on write.
+ */
+export function messageDocumentBytes(
+  document: WithoutSystemFields<Doc<"messages">>,
+) {
+  return getDocumentSize(document as Value as Record<string, Value>);
+}
+
+export function materializeMessageDocument(
+  document: WithoutSystemFields<Doc<"messages">>,
+) {
+  const bytes = messageDocumentBytes(document);
+  if (isConvexDocumentTooLarge(bytes))
+    throw new MessageDocumentTooLargeError(bytes);
+  return document;
+}
+
+/** Build the canonical form of a successful Run output before it owns files. */
+export function materializeSuccessfulAssistantMessage(
+  output: SuccessfulAssistantMessageWithMetadataInternal,
+  fields: {
+    threadId: Id<"threads">;
+    parentMessageId: Id<"messages">;
+    userId: string | undefined;
+    agentName: string;
+    order: number;
+    stepOrder: number;
+  },
+) {
+  return materializeMessageDocument({
+    ...output,
+    ...fields,
+    tool: isTool(output.message),
+    text: extractText(output.message),
+    status: "success",
+  });
 }
 
 export const deleteByIds = mutation({
@@ -175,17 +238,17 @@ export const addMessages = mutation({
   handler: addMessagesHandler,
   returns: v.object({ messages: v.array(vMessageDoc) }),
 });
-async function addMessagesHandler(
+export async function addMessagesHandler(
   ctx: MutationCtx,
   args: ObjectType<typeof addMessagesArgs>,
 ) {
-  let userId = args.userId;
   const threadId = args.threadId;
-  if (!userId && args.threadId) {
-    const thread = await ctx.db.get("threads", args.threadId);
-    assert(thread, `Thread ${args.threadId} not found`);
-    userId = thread.userId;
-  }
+  // This read is intentional even when the caller supplies a user id. It
+  // makes the message write conflict with a thread tombstone, so deletion
+  // cannot leave a late save behind after it has swept this page.
+  const thread = await activeThread(ctx, threadId);
+  assert(thread, `Thread ${threadId} not found or is being deleted`);
+  const userId = args.userId ?? thread.userId;
   const {
     embeddings,
     failPendingSteps,
@@ -294,17 +357,18 @@ async function addMessagesHandler(
         messageDoc.status = "failed";
         messageDoc.error = error;
       }
-      if (message.fileIds) {
-        await changeRefcount(
-          ctx,
-          pendingMessage.fileIds ?? [],
-          message.fileIds,
-        );
-      }
-      await ctx.db.replace("messages", pendingMessage._id, {
+      const replacement = materializeMessageDocument({
         ...messageDoc,
         order: pendingMessage.order,
         stepOrder: pendingMessage.stepOrder,
+      });
+      await changeRefcount(
+        ctx,
+        pendingMessage.fileIds ?? [],
+        message.fileIds ?? [],
+      );
+      await ctx.db.replace("messages", pendingMessage._id, {
+        ...replacement,
       });
       toReturn.push((await ctx.db.get("messages", pendingMessage._id))!);
       continue;
@@ -324,11 +388,11 @@ async function addMessagesHandler(
       }
       stepOrder++;
     }
-    const messageId = await ctx.db.insert("messages", {
+    const messageId = await ctx.db.insert("messages", materializeMessageDocument({
       ...messageDoc,
       order,
       stepOrder,
-    });
+    }));
     if (message.fileIds) {
       await changeRefcount(ctx, [], message.fileIds);
     }
@@ -407,6 +471,9 @@ export const finalizeMessage = mutation({
   handler: async (ctx, { messageId, result }) => {
     const message = await ctx.db.get("messages", messageId);
     assert(message, `Message ${messageId} not found`);
+    // Deletion owns cleanup of this pending message and its streams. Do not
+    // materialize a new durable message while that aggregate is fenced.
+    if (!(await activeThread(ctx, message.threadId))) return;
     if (message.status !== "pending") {
       console.debug(
         "Trying to finalize a message that's already",
@@ -474,6 +541,10 @@ export const updateMessage = mutation({
   handler: async (ctx, args) => {
     const message = await ctx.db.get("messages", args.messageId);
     assert(message, `Message ${args.messageId} not found`);
+    assert(
+      await activeThread(ctx, message.threadId),
+      `Thread ${message.threadId} not found or is being deleted`,
+    );
 
     if (args.patch.fileIds) {
       await changeRefcount(ctx, message.fileIds ?? [], args.patch.fileIds);
@@ -528,6 +599,14 @@ export const cloneMessageBatch = internalMutation({
     continueCursor: string;
     isDone: boolean;
   }> => {
+    assert(
+      await activeThread(ctx, args.sourceThreadId),
+      `Source thread ${args.sourceThreadId} not found or is being deleted`,
+    );
+    assert(
+      await activeThread(ctx, args.targetThreadId),
+      `Target thread ${args.targetThreadId} not found or is being deleted`,
+    );
     const orderOffset = args.insertAtOrder ?? 0;
     const result = await listMessagesByThreadIdHandler(ctx, {
       threadId: args.sourceThreadId,

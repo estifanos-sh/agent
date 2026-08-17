@@ -5495,6 +5495,196 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         Name
       >;
     };
+    runs: {
+      cancel: FunctionReference<
+        "mutation",
+        "internal",
+        { runId: string },
+        {
+          _creationTime: number;
+          _id: string;
+          activeGenerationId?: string;
+          agentName: string;
+          cancelRequested: boolean;
+          error?: string;
+          finalMessageId?: string;
+          idempotencyKey: string;
+          promptMessageId: string;
+          status:
+            | "queued"
+            | "running"
+            | "completed"
+            | "failed"
+            | "canceled"
+            | "requires_attention";
+          threadId: string;
+        },
+        Name
+      >;
+      get: FunctionReference<
+        "query",
+        "internal",
+        { runId: string },
+        {
+          _creationTime: number;
+          _id: string;
+          activeGenerationId?: string;
+          agentName: string;
+          cancelRequested: boolean;
+          error?: string;
+          finalMessageId?: string;
+          idempotencyKey: string;
+          promptMessageId: string;
+          status:
+            | "queued"
+            | "running"
+            | "completed"
+            | "failed"
+            | "canceled"
+            | "requires_attention";
+          threadId: string;
+        } | null,
+        Name
+      >;
+      getGeneration: FunctionReference<
+        "query",
+        "internal",
+        { generationId: string },
+        {
+          _creationTime: number;
+          _id: string;
+          attempt: number;
+          error?: string;
+          modelRevision: string;
+          runId: string;
+          sequence: number;
+          status:
+            | "queued"
+            | "dispatching"
+            | "outcome_unknown"
+            | "output_ready"
+            | "completed"
+            | "failed"
+            | "input_changed"
+            | "canceled";
+        } | null,
+        Name
+      >;
+      list: FunctionReference<
+        "query",
+        "internal",
+        {
+          paginationOpts: {
+            cursor: string | null;
+            endCursor?: string | null;
+            id?: number;
+            maximumBytesRead?: number;
+            maximumRowsRead?: number;
+            numItems: number;
+          };
+          threadId: string;
+        },
+        {
+          continueCursor: string;
+          isDone: boolean;
+          page: Array<{
+            _creationTime: number;
+            _id: string;
+            activeGenerationId?: string;
+            agentName: string;
+            cancelRequested: boolean;
+            error?: string;
+            finalMessageId?: string;
+            idempotencyKey: string;
+            promptMessageId: string;
+            status:
+              | "queued"
+              | "running"
+              | "completed"
+              | "failed"
+              | "canceled"
+              | "requires_attention";
+            threadId: string;
+          }>;
+        },
+        Name
+      >;
+      start: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          agentName: string;
+          idempotencyKey: string;
+          message: {
+            content:
+              | string
+              | Array<
+                  | {
+                      providerMetadata?: Record<string, Record<string, any>>;
+                      providerOptions?: Record<string, Record<string, any>>;
+                      text: string;
+                      type: "text";
+                    }
+                  | {
+                      image:
+                        | string
+                        | ArrayBuffer
+                        | {
+                            reference: Record<string, string>;
+                            type: "reference";
+                          };
+                      mediaType?: string;
+                      mimeType?: string;
+                      providerOptions?: Record<string, Record<string, any>>;
+                      type: "image";
+                    }
+                  | {
+                      data:
+                        | string
+                        | ArrayBuffer
+                        | {
+                            reference: Record<string, string>;
+                            type: "reference";
+                          };
+                      filename?: string;
+                      mediaType?: string;
+                      mimeType?: string;
+                      providerMetadata?: Record<string, Record<string, any>>;
+                      providerOptions?: Record<string, Record<string, any>>;
+                      type: "file";
+                    }
+                >;
+            providerOptions?: Record<string, Record<string, any>>;
+            role: "user";
+          };
+          modelConfig: any;
+          modelHandle: string;
+          modelRevision: string;
+          selectionLimit: number;
+          threadId: string;
+        },
+        {
+          _creationTime: number;
+          _id: string;
+          activeGenerationId?: string;
+          agentName: string;
+          cancelRequested: boolean;
+          error?: string;
+          finalMessageId?: string;
+          idempotencyKey: string;
+          promptMessageId: string;
+          status:
+            | "queued"
+            | "running"
+            | "completed"
+            | "failed"
+            | "canceled"
+            | "requires_attention";
+          threadId: string;
+        },
+        Name
+      >;
+    };
     streams: {
       abort: FunctionReference<
         "mutation",

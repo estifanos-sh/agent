@@ -11,7 +11,9 @@
 import type * as apiKeys from "../apiKeys.js";
 import type * as files from "../files.js";
 import type * as messages from "../messages.js";
+import type * as runs from "../runs.js";
 import type * as streams from "../streams.js";
+import type * as threadLifecycle from "../threadLifecycle.js";
 import type * as threads from "../threads.js";
 import type * as users from "../users.js";
 import type * as vector_index from "../vector/index.js";
@@ -28,7 +30,9 @@ const fullApi: ApiFromModules<{
   apiKeys: typeof apiKeys;
   files: typeof files;
   messages: typeof messages;
+  runs: typeof runs;
   streams: typeof streams;
+  threadLifecycle: typeof threadLifecycle;
   threads: typeof threads;
   users: typeof users;
   "vector/index": typeof vector_index;

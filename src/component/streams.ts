@@ -26,6 +26,7 @@ import {
   projectPersistedUIMessageChunks,
 } from "../streaming/materializePersistedUIMessageChunks.js";
 import { changeRefcount } from "./files.js";
+import { activeThread } from "./threadLifecycle.js";
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -53,6 +54,10 @@ export const addDelta = mutation({
       console.warn("Stream not found", args.streamId);
       return false;
     }
+    // Deltas are child writes too. Reading the parent creates a transaction
+    // conflict with a concurrent tombstone instead of appending after the
+    // deletion sweep passed this stream.
+    if (!(await activeThread(ctx, stream.threadId))) return false;
     if (stream.state.kind !== "streaming") {
       return false;
     }
@@ -126,6 +131,9 @@ export const create = mutation({
   ]),
   returns: v.id("streamingMessages"),
   handler: async (ctx, args) => {
+    if (!(await activeThread(ctx, args.threadId))) {
+      throw new Error(`Thread ${args.threadId} not found or is being deleted`);
+    }
     const state = { kind: "streaming" as const, lastHeartbeat: Date.now() };
     // TODO: enforce order/stepOrder uniqueness?
     const streamId = await ctx.db.insert("streamingMessages", {
@@ -201,6 +209,7 @@ export const abortByOrder = mutation({
   args: { threadId: v.id("threads"), order: v.number(), reason: v.string() },
   returns: v.boolean(),
   handler: async (ctx, args) => {
+    if (!(await activeThread(ctx, args.threadId))) return false;
     const streams = await ctx.db
       .query("streamingMessages")
       .withIndex("threadId_state_order_stepOrder", (q) =>
@@ -239,11 +248,17 @@ async function abortById(
   if (!stream) {
     throw new Error(`Stream not found: ${args.streamId}`);
   }
-  if (args.finalDelta) {
-    await ctx.db.insert("streamDeltas", args.finalDelta);
-  }
+  if (!(await activeThread(ctx, stream.threadId))) return false;
   if (stream.state.kind !== "streaming") {
     return false;
+  }
+  if (args.finalDelta) {
+    if (args.finalDelta.streamId !== args.streamId)
+      throw new Error("finalDelta.streamId must match streamId");
+    await ctx.db.insert("streamDeltas", {
+      ...args.finalDelta,
+      streamId: args.streamId,
+    });
   }
   await cleanupTimeoutFn(ctx, stream);
   const cleanupFnId = await scheduleStreamDeletion(ctx, args.streamId);
@@ -285,18 +300,24 @@ export async function finishHandler(
     finalDelta?: WithoutSystemFields<Doc<"streamDeltas">>;
   },
 ) {
-  if (args.finalDelta) {
-    await ctx.db.insert("streamDeltas", args.finalDelta);
-  }
   const stream = await ctx.db.get("streamingMessages", args.streamId);
   if (!stream) {
     throw new Error(`Stream not found: ${args.streamId}`);
   }
+  if (!(await activeThread(ctx, stream.threadId))) return;
   if (stream.state.kind !== "streaming") {
     console.warn(
       `Stream trying to finish ${args.streamId} but is ${stream.state.kind}`,
     );
     return;
+  }
+  if (args.finalDelta) {
+    if (args.finalDelta.streamId !== args.streamId)
+      throw new Error("finalDelta.streamId must match streamId");
+    await ctx.db.insert("streamDeltas", {
+      ...args.finalDelta,
+      streamId: args.streamId,
+    });
   }
   await cleanupTimeoutFn(ctx, stream);
   const cleanupFnId = await scheduleStreamDeletion(ctx, args.streamId);
@@ -345,6 +366,7 @@ async function heartbeatStream(
     console.warn("Stream not found", args.streamId);
     return;
   }
+  if (!(await activeThread(ctx, stream.threadId))) return;
   if (stream.state.kind !== "streaming") {
     return;
   }
@@ -391,6 +413,10 @@ export async function timeoutStreamHandler(
     console.warn("Stream not found", args.streamId);
     return;
   }
+  // This is cleanup for a stream that already exists, not a producer. Its
+  // parent can legitimately have been tombstoned or removed before a delayed
+  // V1 timeout runs; leave the stream abortable so its scheduled deletion can
+  // release any file ownership.
   const cleanupFnId = await scheduleStreamDeletion(ctx, args.streamId);
   await ctx.db.patch("streamingMessages", args.streamId, {
     state: { kind: "aborted", reason: "timeout", cleanupFnId },
@@ -528,7 +554,14 @@ export const deleteAllStreamsForThreadIdAsync = mutation({
         },
       );
     } else {
-      await ctx.db.delete("threads", args.threadId);
+      // V1 scheduled this exact public address as the final phase of thread
+      // deletion. Hand its now-empty stream sweep to the v2 aggregate owner;
+      // it rechecks Messages and Runs before removing the parent.
+      await ctx.scheduler.runAfter(
+        0,
+        internal.threads._continueDeleteAllForThreadIdAsync,
+        { threadId: args.threadId },
+      );
     }
     return result;
   },

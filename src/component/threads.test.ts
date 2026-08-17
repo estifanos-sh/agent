@@ -6,8 +6,123 @@ import { api, internal } from "./_generated/api.js";
 import type { Id } from "./_generated/dataModel.js";
 import schema from "./schema.js";
 import { modules } from "./setup.test.js";
+import { makeFunctionReference, createFunctionHandle } from "convex/server";
 
 describe("threads", () => {
+  test("run cleanup is bounded when a future Run has multiple Generations", async () => {
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {
+      userId: "multi-generation",
+    });
+    const model = makeFunctionReference<"action">("runs.test:testModel");
+    const handle = await t.run(() => createFunctionHandle(model));
+    const run = await t.mutation(api.runs.start, {
+      threadId: thread._id as Id<"threads">,
+      idempotencyKey: "multi-generation",
+      agentName: "test",
+      message: { role: "user", content: "hello" },
+      modelHandle: handle,
+      modelRevision: "test/v1",
+      modelConfig: {},
+      selectionLimit: 10,
+    });
+    await t.run(async (ctx) => {
+      const first = await ctx.db
+        .query("generations")
+        .withIndex("runId_sequence", (q) => q.eq("runId", run._id))
+        .unique();
+      if (!first) throw new Error("expected Generation");
+      const input = await ctx.db.get("generationInputs", first.inputId);
+      if (!input) throw new Error("expected Generation input");
+      const inputId = await ctx.db.insert("generationInputs", {
+        threadId: input.threadId,
+        throughMessageId: input.throughMessageId,
+        throughOrder: input.throughOrder,
+        throughStepOrder: input.throughStepOrder,
+        messageCount: input.messageCount,
+        messageBytes: input.messageBytes,
+        messageDigest: input.messageDigest,
+        selectionVersion: input.selectionVersion,
+        selectionLimit: input.selectionLimit,
+      });
+      await ctx.db.insert("generations", {
+        runId: run._id,
+        inputId,
+        sequence: 1,
+        status: "queued",
+        modelHandle: first.modelHandle,
+        modelRevision: first.modelRevision,
+        modelConfig: first.modelConfig,
+        fence: 0,
+        attempt: 0,
+        invocationKey: "cleanup-test:1",
+        watchdogEpoch: 0,
+      });
+    });
+
+    for (let i = 0; i < 3; i++) {
+      expect(
+        await t.mutation(internal.threads._deleteRunsPageForThreadId, {
+          threadId: thread._id as Id<"threads">,
+        }),
+      ).toMatchObject({ isDone: false });
+    }
+    expect(
+      await t.mutation(internal.threads._deleteRunsPageForThreadId, {
+        threadId: thread._id as Id<"threads">,
+      }),
+    ).toMatchObject({ isDone: true });
+    expect(await t.query(api.runs.get, { runId: run._id })).toBeNull();
+  });
+
+  test("thread deletion cleans the complete Run graph and releases staged output files", async () => {
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {
+      userId: "run-delete",
+    });
+    const model = makeFunctionReference<"action">("runs.test:testModel");
+    const handle = await t.run(() => createFunctionHandle(model));
+    const file = await t.mutation(api.files.addFile, {
+      storageId: "store/delete",
+      hash: "delete-output",
+    });
+    const run = await t.mutation(api.runs.start, {
+      threadId: thread._id as Id<"threads">,
+      idempotencyKey: "delete-run",
+      agentName: "test",
+      message: { role: "user", content: "hello" },
+      modelHandle: handle,
+      modelRevision: "test/v1",
+      modelConfig: {},
+      selectionLimit: 10,
+    });
+    const claim = await t.mutation(internal.runs.claim, { runId: run._id });
+    if (claim.kind !== "claimed") throw new Error("expected claim");
+    await t.mutation(internal.runs.dispatch, {
+      generationId: claim.generationId,
+      fence: claim.fence,
+    });
+    await t.mutation(internal.runs.stageOutput, {
+      generationId: claim.generationId,
+      fence: claim.fence,
+      output: {
+        message: { role: "assistant", content: "late" },
+        fileIds: [file.fileId],
+      },
+    });
+    await t.action(api.threads.deleteAllForThreadIdSync, {
+      threadId: thread._id as Id<"threads">,
+    });
+    expect(await t.query(api.runs.get, { runId: run._id })).toBeNull();
+    expect(
+      await t.query(api.runs.getGeneration, {
+        generationId: claim.generationId,
+      }),
+    ).toBeNull();
+    expect(await t.query(api.files.get, { fileId: file.fileId })).toMatchObject(
+      { refcount: 0 },
+    );
+  });
   test("createThread creates a thread with correct data", async () => {
     const t = convexTest(schema, modules);
 
@@ -23,6 +138,206 @@ describe("threads", () => {
     expect(thread.status).toBe("active");
     expect(thread._id).toBeTruthy();
     expect(thread._creationTime).toBeTruthy();
+  });
+
+  test("the deletion tombstone stays private", async () => {
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {
+      userId: "private-tombstone",
+    });
+    await t.run((ctx) =>
+      ctx.db.patch("threads", thread._id as Id<"threads">, { deleting: true }),
+    );
+    expect(
+      await t.query(api.threads.getThread, {
+        threadId: thread._id as Id<"threads">,
+      }),
+    ).not.toHaveProperty("deleting");
+  });
+
+  test("a tombstone fences message and stream producers", async () => {
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {
+      userId: "producer-fence",
+    });
+    const streamId = await t.mutation(api.streams.create, {
+      threadId: thread._id as Id<"threads">,
+      order: 0,
+      stepOrder: 0,
+      format: "UIMessageChunk",
+    });
+    await t.mutation(internal.threads._markDeleting, {
+      threadId: thread._id as Id<"threads">,
+    });
+
+    await expect(
+      t.mutation(api.messages.addMessages, {
+        threadId: thread._id as Id<"threads">,
+        messages: [{ message: { role: "user", content: "late" } }],
+      }),
+    ).rejects.toThrow("is being deleted");
+    await expect(
+      t.mutation(api.streams.create, {
+        threadId: thread._id as Id<"threads">,
+        order: 1,
+        stepOrder: 0,
+        format: "UIMessageChunk",
+      }),
+    ).rejects.toThrow("is being deleted");
+    expect(
+      await t.mutation(api.streams.addDelta, {
+        streamId,
+        start: 0,
+        end: 1,
+        parts: [{ type: "text-delta", delta: "late" }],
+      }),
+    ).toBe(false);
+  });
+
+  test("stream-only cleanup never deletes its parent or Run aggregate", async () => {
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {
+      userId: "stream-owner",
+    });
+    const streamId = await t.mutation(api.streams.create, {
+      threadId: thread._id as Id<"threads">,
+      order: 0,
+      stepOrder: 0,
+      format: "UIMessageChunk",
+    });
+    const model = makeFunctionReference<"action">("runs.test:testModel");
+    const handle = await t.run(() => createFunctionHandle(model));
+    const run = await t.mutation(api.runs.start, {
+      threadId: thread._id as Id<"threads">,
+      idempotencyKey: "stream-owner",
+      agentName: "test",
+      message: { role: "user", content: "hello" },
+      modelHandle: handle,
+      modelRevision: "test/v1",
+      modelConfig: {},
+      selectionLimit: 10,
+    });
+
+    await t.action(api.streams.deleteAllStreamsForThreadIdSync, {
+      threadId: thread._id as Id<"threads">,
+    });
+    expect(
+      await t.query(api.threads.getThread, {
+        threadId: thread._id as Id<"threads">,
+      }),
+    ).not.toBeNull();
+    expect(await t.query(api.runs.get, { runId: run._id })).not.toBeNull();
+    await t.run(async (ctx) => {
+      expect(await ctx.db.get("streamingMessages", streamId)).toBeNull();
+    });
+  });
+
+  test("a persisted V1 stream-deletion continuation hands off to aggregate deletion", async () => {
+    vi.useFakeTimers();
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {
+      userId: "legacy-stream-delete",
+    });
+    await t.mutation(api.messages.addMessages, {
+      threadId: thread._id as Id<"threads">,
+      messages: [{ message: { role: "user", content: "legacy" } }],
+    });
+    await t.run((ctx) =>
+      ctx.db.insert("streamingMessages", {
+        threadId: thread._id as Id<"threads">,
+        order: 0,
+        stepOrder: 0,
+        format: "UIMessageChunk",
+        state: { kind: "finished", endedAt: Date.now() },
+      }),
+    );
+
+    await t.mutation(api.streams.deleteAllStreamsForThreadIdAsync, {
+      threadId: thread._id as Id<"threads">,
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+
+    expect(
+      await t.query(api.threads.getThread, {
+        threadId: thread._id as Id<"threads">,
+      }),
+    ).toBeNull();
+    vi.useRealTimers();
+  });
+
+  test("async deletion accepts legacy continuation fields but restarts the safe sweep", async () => {
+    vi.useFakeTimers();
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {
+      userId: "private-delete-state",
+    });
+    const model = makeFunctionReference<"action">("runs.test:testModel");
+    const handle = await t.run(() => createFunctionHandle(model));
+    const run = await t.mutation(api.runs.start, {
+      threadId: thread._id as Id<"threads">,
+      idempotencyKey: "legacy-delete",
+      agentName: "test",
+      message: { role: "user", content: "hello" },
+      modelHandle: handle,
+      modelRevision: "test/v1",
+      modelConfig: {},
+      selectionLimit: 10,
+    });
+
+    const result = await t.mutation(api.threads.deleteAllForThreadIdAsync, {
+      threadId: thread._id as Id<"threads">,
+      cursor: "legacy-cursor",
+      messagesDone: true,
+      streamsDone: true,
+      streamOrder: 999,
+      deltaCursor: "legacy-delta",
+    });
+    expect(result.isDone).toBe(false);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await t.query(api.runs.get, { runId: run._id })).toBeNull();
+    expect(
+      await t.query(api.threads.getThread, {
+        threadId: thread._id as Id<"threads">,
+      }),
+    ).toBeNull();
+    vi.useRealTimers();
+  });
+
+  test("a retry sweeps dependencies after an earlier attempt removed its thread", async () => {
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {
+      userId: "orphaned-parent",
+    });
+    const model = makeFunctionReference<"action">("runs.test:testModel");
+    const handle = await t.run(() => createFunctionHandle(model));
+    const run = await t.mutation(api.runs.start, {
+      threadId: thread._id as Id<"threads">,
+      idempotencyKey: "orphaned-parent",
+      agentName: "test",
+      message: { role: "user", content: "hello" },
+      modelHandle: handle,
+      modelRevision: "test/v1",
+      modelConfig: {},
+      selectionLimit: 10,
+    });
+
+    // Model an old continuation which removed the parent too early.
+    await t.run((ctx) => ctx.db.delete("threads", thread._id as Id<"threads">));
+    await t.action(api.threads.deleteAllForThreadIdSync, {
+      threadId: thread._id as Id<"threads">,
+    });
+
+    expect(await t.query(api.runs.get, { runId: run._id })).toBeNull();
+    await t.run(async (ctx) => {
+      expect(
+        await ctx.db
+          .query("messages")
+          .withIndex("threadId_status_tool_order_stepOrder", (q) =>
+            q.eq("threadId", thread._id as Id<"threads">),
+          )
+          .collect(),
+      ).toHaveLength(0);
+    });
   });
 
   test("getThread returns thread data", async () => {
@@ -320,11 +635,11 @@ describe("threads", () => {
     });
     expect(afterThread).toBeNull();
 
-    // Verify streams are deleted
-    const afterStreams = await t.query(api.streams.list, {
-      threadId: thread._id as Id<"threads">,
-    });
-    expect(afterStreams).toHaveLength(0);
+    // Legacy stream rows are swept even though v2 no longer exposes a stream
+    // reader API.
+    expect(
+      await t.run((ctx) => ctx.db.query("streamingMessages").collect()),
+    ).toHaveLength(0);
 
     // Reset to normal timers
     vi.useRealTimers();
@@ -373,12 +688,13 @@ describe("threads", () => {
       iterations++;
     }
 
-    // Thread should be deleted when done
+    // A page helper may only remove messages. Aggregate deletion owns the
+    // parent so it can sweep Runs and streams before removing it.
     expect(currentResult.isDone).toBe(true);
     const afterThread = await t.query(api.threads.getThread, {
       threadId: thread._id as Id<"threads">,
     });
-    expect(afterThread).toBeNull();
+    expect(afterThread).not.toBeNull();
   });
 
   test("deletePageForThreadId with custom limit works", async () => {

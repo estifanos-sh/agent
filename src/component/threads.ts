@@ -20,6 +20,12 @@ import {
 import { deleteMessage } from "./messages.js";
 import { schema, v } from "./schema.js";
 import { deleteStreamsPageForThreadId } from "./streams.js";
+import { deleteRunsPageForThreadId } from "./runs.js";
+import {
+  activeThread,
+  deleteThreadIfEmpty,
+  markThreadDeleting,
+} from "./threadLifecycle.js";
 
 function publicThreadOrNull(thread: Doc<"threads"> | null): ThreadDoc | null {
   if (thread === null) {
@@ -29,7 +35,12 @@ function publicThreadOrNull(thread: Doc<"threads"> | null): ThreadDoc | null {
 }
 
 function publicThread(thread: Doc<"threads">): ThreadDoc {
-  return omit(thread, ["defaultSystemPrompt", "parentThreadIds", "order"]);
+  return omit(thread, [
+    "defaultSystemPrompt",
+    "parentThreadIds",
+    "order",
+    "deleting",
+  ]);
 }
 
 export const getThread = query({
@@ -63,7 +74,7 @@ export const listThreadsByUserId = query({
 const vThread = schema.tables.threads.validator;
 
 export const createThread = mutation({
-  args: omit(vThread.fields, ["order", "status"]),
+  args: omit(vThread.fields, ["order", "status", "deleting"]),
   handler: async (ctx, args) => {
     const threadId = await ctx.db.insert("threads", {
       ...args,
@@ -87,12 +98,22 @@ export const updateThread = mutation({
     patch: v.object(partial(pick(vThread.fields, threadFieldsSupportingPatch))),
   },
   handler: async (ctx, args) => {
-    const thread = await ctx.db.get("threads", args.threadId);
-    assert(thread, `Thread ${args.threadId} not found`);
+    const thread = await activeThread(ctx, args.threadId);
+    assert(thread, `Thread ${args.threadId} not found or is being deleted`);
     await ctx.db.patch("threads", args.threadId, args.patch);
     return publicThread((await ctx.db.get("threads", args.threadId))!);
   },
   returns: vThreadDoc,
+});
+
+/**
+ * A deletion tombstone is private state: callers still see the normal thread
+ * shape, while producers can atomically refuse to attach new durable work.
+ */
+export const _markDeleting = internalMutation({
+  args: { threadId: v.id("threads") },
+  returns: v.boolean(),
+  handler: async (ctx, args) => markThreadDeleting(ctx, args.threadId),
 });
 
 export const searchThreadTitles = query({
@@ -137,26 +158,51 @@ export const searchThreadTitles = query({
 export const deleteAllForThreadIdSync = action({
   args: { threadId: v.id("threads"), limit: v.optional(v.number()) },
   handler: async (ctx, args) => {
-    let cursor: string | undefined = undefined;
+    // Do not treat a missing Thread as an already-complete deletion. A prior
+    // attempt may have removed the parent before it reached Run, Message, or
+    // Stream cleanup; this retry must still sweep those dependents.
+    await ctx.runMutation(internal.threads._markDeleting, args);
     while (true) {
-      const result: DeleteThreadReturns = await ctx.runMutation(
-        internal.threads._deletePageForThreadId,
-        { threadId: args.threadId, cursor, limit: args.limit },
-      );
-      if (result.isDone) {
-        break;
+      let runId: Doc<"runs">["_id"] | undefined;
+      while (true) {
+        const result: DeleteRunsReturns = await ctx.runMutation(
+          internal.threads._deleteRunsPageForThreadId,
+          { threadId: args.threadId, runId },
+        );
+        if (result.isDone) break;
+        runId = result.runId;
       }
-      cursor = result.cursor;
+      let cursor: string | undefined = undefined;
+      while (true) {
+        const result: DeleteThreadReturns = await ctx.runMutation(
+          internal.threads._deletePageForThreadId,
+          { threadId: args.threadId, cursor, limit: args.limit },
+        );
+        if (result.isDone) break;
+        cursor = result.cursor;
+      }
+      await ctx.runAction(api.streams.deleteAllStreamsForThreadIdSync, {
+        threadId: args.threadId,
+      });
+      if (
+        await ctx.runMutation(internal.threads._deleteIfEmptyForThreadId, {
+          threadId: args.threadId,
+        })
+      )
+        return null;
+      // The tombstone prevents normal producers, but an interrupted legacy
+      // deletion can leave old children behind. Re-sweep instead of removing
+      // the parent and making those rows unreachable.
     }
-    await ctx.runAction(api.streams.deleteAllStreamsForThreadIdSync, {
-      threadId: args.threadId,
-    });
   },
   returns: v.null(),
 });
 
-const deleteThreadArgs = {
+const publicDeleteThreadArgs = {
   threadId: v.id("threads"),
+  // These were public continuation arguments before deletion became a
+  // private state machine. Keep accepting them during the upgrade, but do
+  // not trust them: every caller-initiated deletion restarts the full sweep.
   cursor: v.optional(v.string()),
   messagesDone: v.optional(v.boolean()),
   streamsDone: v.optional(v.boolean()),
@@ -164,17 +210,150 @@ const deleteThreadArgs = {
   deltaCursor: v.optional(v.string()),
   limit: v.optional(v.number()),
 };
-type DeleteThreadArgs = ObjectType<typeof deleteThreadArgs>;
+
+/**
+ * The resumable deletion cursor is deliberately internal. A public caller may
+ * start deletion, but must not be able to skip a phase or resume a cursor that
+ * belongs to a different deletion attempt.
+ */
+const deleteThreadContinuationArgs = {
+  threadId: v.id("threads"),
+  cursor: v.optional(v.string()),
+  messagesDone: v.optional(v.boolean()),
+  runsDone: v.optional(v.boolean()),
+  runsRunId: v.optional(v.id("runs")),
+  streamsDone: v.optional(v.boolean()),
+  streamOrder: v.optional(v.number()),
+  deltaCursor: v.optional(v.string()),
+  limit: v.optional(v.number()),
+  deleteThread: v.optional(v.boolean()),
+};
+type DeleteThreadContinuationArgs = ObjectType<
+  typeof deleteThreadContinuationArgs
+>;
 const deleteThreadReturns = {
   cursor: v.string(),
   isDone: v.boolean(),
 };
 type DeleteThreadReturns = ObjectType<typeof deleteThreadReturns>;
+const deleteRunsReturns = {
+  isDone: v.boolean(),
+  runId: v.optional(v.id("runs")),
+};
+type DeleteRunsReturns = ObjectType<typeof deleteRunsReturns>;
 
 export const _deletePageForThreadId = internalMutation({
-  args: deleteThreadArgs,
+  args: deleteThreadContinuationArgs,
   handler: deletePageForThreadIdHandler,
   returns: deleteThreadReturns,
+});
+export const _deleteRunsPageForThreadId = internalMutation({
+  args: {
+    threadId: v.id("threads"),
+    runId: v.optional(v.id("runs")),
+  },
+  handler: deleteRunsPageForThreadId,
+  returns: deleteRunsReturns,
+});
+
+/**
+ * The parent is deleted only after the aggregate sweep observes no direct
+ * children. This final read also makes an old or concurrent cleanup retry
+ * rather than orphaning a late legacy row.
+ */
+export const _deleteIfEmptyForThreadId = internalMutation({
+  args: { threadId: v.id("threads") },
+  returns: v.boolean(),
+  handler: (ctx, args) => deleteThreadIfEmpty(ctx, args.threadId),
+});
+
+const deleteAllForThreadIdAsyncReturns = v.object({ isDone: v.boolean() });
+
+async function continueDeleteAllForThreadIdAsync(
+  ctx: MutationCtx,
+  args: DeleteThreadContinuationArgs,
+): Promise<{ isDone: boolean }> {
+  // A missing parent is not proof that its dependents are gone: an older
+  // continuation, or a previous sync attempt, may already have removed it.
+  // Continue sweeping all dependent tables so retries remain idempotent.
+  await markThreadDeleting(ctx, args.threadId);
+
+  let runsResult = {
+    isDone: args.runsDone ?? false,
+    runId: args.runsRunId,
+  };
+  if (!args.runsDone) {
+    runsResult = await deleteRunsPageForThreadId(ctx, {
+      threadId: args.threadId,
+      runId: args.runsRunId,
+    });
+  }
+  if (!runsResult.isDone) {
+    await ctx.scheduler.runAfter(
+      0,
+      internal.threads._continueDeleteAllForThreadIdAsync,
+      {
+        ...args,
+        runsDone: false,
+        runsRunId: runsResult.runId,
+      },
+    );
+    return { isDone: false };
+  }
+
+  let messagesResult = {
+    isDone: args.messagesDone ?? false,
+    cursor: args.cursor,
+  };
+  if (!args.messagesDone) {
+    messagesResult = await deletePageForThreadIdHandler(ctx, {
+      ...args,
+      deleteThread: false,
+    });
+  }
+  let streamResult = {
+    isDone: args.streamsDone ?? false,
+    streamOrder: args.streamOrder,
+    deltaCursor: args.deltaCursor,
+  };
+  if (!args.streamsDone) {
+    streamResult = await deleteStreamsPageForThreadId(ctx, {
+      threadId: args.threadId,
+      streamOrder: args.streamOrder,
+      deltaCursor: args.deltaCursor,
+    });
+  }
+  const swept = messagesResult.isDone && streamResult.isDone;
+  const isDone =
+    swept &&
+    (await deleteThreadIfEmpty(ctx, args.threadId));
+  if (!isDone) {
+    await ctx.scheduler.runAfter(
+      0,
+      internal.threads._continueDeleteAllForThreadIdAsync,
+      {
+        threadId: args.threadId,
+        // If the final emptiness check found a child, restart every phase. This
+        // is cheap for an empty aggregate and keeps an old writer from becoming
+        // an orphan after a partial pre-tombstone deletion.
+        runsDone: swept ? false : runsResult.isDone,
+        runsRunId: swept ? undefined : runsResult.runId,
+        cursor: swept ? undefined : messagesResult.cursor,
+        messagesDone: swept ? false : messagesResult.isDone,
+        streamsDone: swept ? false : streamResult.isDone,
+        streamOrder: swept ? undefined : streamResult.streamOrder,
+        deltaCursor: swept ? undefined : streamResult.deltaCursor,
+        limit: args.limit,
+      },
+    );
+  }
+  return { isDone };
+}
+
+export const _continueDeleteAllForThreadIdAsync = internalMutation({
+  args: deleteThreadContinuationArgs,
+  handler: continueDeleteAllForThreadIdAsync,
+  returns: deleteAllForThreadIdAsyncReturns,
 });
 
 /**
@@ -182,46 +361,23 @@ export const _deletePageForThreadId = internalMutation({
  * It will continue deleting pages asynchronously.
  */
 export const deleteAllForThreadIdAsync = mutation({
-  args: deleteThreadArgs,
+  args: publicDeleteThreadArgs,
   handler: async (ctx, args) => {
-    let messagesResult = {
-      isDone: args.messagesDone ?? false,
-      cursor: args.cursor,
-    };
-    if (!args.messagesDone) {
-      messagesResult = await deletePageForThreadIdHandler(ctx, args);
-    }
-    let streamResult = {
-      isDone: args.streamsDone ?? false,
-      streamOrder: args.streamOrder,
-      deltaCursor: args.deltaCursor,
-    };
-    if (!args.streamsDone) {
-      streamResult = await deleteStreamsPageForThreadId(ctx, {
-        threadId: args.threadId,
-        streamOrder: args.streamOrder,
-        deltaCursor: args.deltaCursor,
-      });
-    }
-    const isDone = messagesResult.isDone && streamResult.isDone;
-    if (!isDone) {
-      await ctx.scheduler.runAfter(0, api.threads.deleteAllForThreadIdAsync, {
-        threadId: args.threadId,
-        cursor: messagesResult.cursor,
-        messagesDone: messagesResult.isDone,
-        streamsDone: streamResult.isDone,
-        streamOrder: streamResult.streamOrder,
-        deltaCursor: streamResult.deltaCursor,
-      });
-    }
-    return { isDone };
+    await markThreadDeleting(ctx, args.threadId);
+    // Legacy continuation fields are accepted only for wire compatibility.
+    // The aggregate owns its cursor; a public retry cannot skip Run or
+    // staged-output cleanup by presenting an old continuation.
+    return continueDeleteAllForThreadIdAsync(ctx, {
+      threadId: args.threadId,
+      limit: args.limit,
+    });
   },
-  returns: v.object({ isDone: v.boolean() }),
+  returns: deleteAllForThreadIdAsyncReturns,
 });
 
 async function deletePageForThreadIdHandler(
   ctx: MutationCtx,
-  args: DeleteThreadArgs,
+  args: DeleteThreadContinuationArgs,
 ): Promise<DeleteThreadReturns> {
   const messages = await paginator(ctx.db, schema)
     .query("messages")
@@ -232,13 +388,8 @@ async function deletePageForThreadIdHandler(
       numItems: args.limit ?? 100,
       cursor: args.cursor ?? null,
     });
-  await Promise.all(messages.page.map((m) => deleteMessage(ctx, m)));
-  if (messages.isDone) {
-    const thread = await ctx.db.get("threads", args.threadId);
-    if (thread) {
-      await ctx.db.delete("threads", args.threadId);
-    }
-  }
+  // Refcount changes share file records, so deletion is deliberately ordered.
+  for (const message of messages.page) await deleteMessage(ctx, message);
   return {
     cursor: messages.continueCursor,
     isDone: messages.isDone,
