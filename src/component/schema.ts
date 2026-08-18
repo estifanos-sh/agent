@@ -15,6 +15,7 @@ import {
 } from "../validators.js";
 import { typedV } from "convex-helpers/validators";
 import vectorTables, { vVectorId } from "./vector/tables.js";
+import { generationText } from "./liveOutput.js";
 
 export const schema = defineSchema({
   threads: defineTable({
@@ -129,6 +130,12 @@ export const schema = defineSchema({
     modelConfig: v.any(),
     fence: v.number(),
     attempt: v.number(),
+    // Private projection identity. Clients reach it only through the
+    // Run-scoped read wrapper, never by an arbitrary stream id.
+    // Optional during rollout so first-slice records remain readable. New
+    // Generations always set both atomically.
+    liveOutputStreamId: v.optional(v.id("generationText")),
+    liveOutputAttempt: v.optional(v.number()),
     // A Generation is the provider invocation identity. The Run key identifies
     // user intent; this key identifies one provider call within that intent.
     invocationKey: v.string(),
@@ -160,6 +167,10 @@ export const schema = defineSchema({
     selectionVersion: v.literal("thread-through/v2"),
     selectionLimit: v.number(),
   }),
+
+  // V2 live text is an app-owned `@convex-dev/stream` v6 projection. Keep the
+  // old tables below untouched for V1 streaming compatibility.
+  ...generationText.tables(),
 
   // Status: if it's done, it's deleted, then deltas are vacuumed
   streamingMessages: defineTable({

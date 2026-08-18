@@ -10,6 +10,7 @@
 
 import type * as apiKeys from "../apiKeys.js";
 import type * as files from "../files.js";
+import type * as liveOutput from "../liveOutput.js";
 import type * as messages from "../messages.js";
 import type * as runs from "../runs.js";
 import type * as streams from "../streams.js";
@@ -29,6 +30,7 @@ import { anyApi, componentsGeneric } from "convex/server";
 const fullApi: ApiFromModules<{
   apiKeys: typeof apiKeys;
   files: typeof files;
+  liveOutput: typeof liveOutput;
   messages: typeof messages;
   runs: typeof runs;
   streams: typeof streams;

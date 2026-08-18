@@ -1,10 +1,15 @@
 import { parse } from "convex-helpers/validators";
 import {
+  streamReadResultValidator,
+  type StreamQueryArgs,
+  type StreamReadResult,
+} from "@convex-dev/stream";
+import {
   createFunctionHandle,
   type FunctionReference,
   type PaginationOptions,
 } from "convex/server";
-import { type Infer, type Validator, type Value } from "convex/values";
+import { v, type Infer, type Validator, type Value } from "convex/values";
 import type {
   ActionCtx,
   AgentComponent,
@@ -17,9 +22,7 @@ import {
   updateThreadMetadata,
 } from "./client/threads.js";
 import { listMessages, saveMessages } from "./client/messages.js";
-import type {
-  Message,
-} from "./validators.js";
+import type { Message } from "./validators.js";
 import type { ModelCallSuccess } from "./validators/v2.js";
 
 type RequiredValueValidator = Validator<Value, "required", string>;
@@ -37,6 +40,12 @@ export type ModelCallArgs<Config extends Value = Value> = {
   input: { messages: ModelInputMessage[] };
   config: { revision: string; value: Config };
   runIdempotencyKey: string;
+  /**
+   * A transient, fenced projection for provider text deltas. Pass this fence
+   * to `appendLiveOutput`; the canonical assistant Message still comes from
+   * this action's result.
+   */
+  liveOutput: { fence: number };
 };
 
 /** A canonical stored message selected for a Generation's model input. */
@@ -59,6 +68,29 @@ export type ModelCallResult =
       failure: { code: string; message: string; retry: "never" };
     }
   | { kind: "outcome_unknown"; message: string };
+
+/** The canonical Stream V6 envelope returned by a live-output app query. */
+export type LiveOutputReadResult = StreamReadResult<"generationText", string>;
+
+/** Return validator for an app-owned query consumed by Stream V6 clients. */
+export const liveOutputReadResultValidator = streamReadResultValidator(
+  v.string(),
+);
+
+/** Append best-effort provider text from an app-owned model action. */
+export async function appendLiveOutput(
+  ctx: MutationCtx | ActionCtx,
+  component: AgentComponent,
+  args: { generationId: string; fence: number; text: string },
+) {
+  try {
+    return await ctx.runMutation(component.runs.appendLiveOutput, args);
+  } catch {
+    // Live output is a disposable UI projection. Losing it must never turn a
+    // definitive provider result into an indeterminate durable Run.
+    return false;
+  }
+}
 
 export class Agent<ConfigValidator extends RequiredValueValidator> {
   readonly threads;
@@ -158,6 +190,21 @@ export class Agent<ConfigValidator extends RequiredValueValidator> {
         ctx: QueryCtx | MutationCtx | ActionCtx,
         args: { generationId: string },
       ) => ctx.runQuery(runs.getGeneration, args),
+      readLiveOutput: (
+        ctx: QueryCtx | MutationCtx | ActionCtx,
+        args: {
+          runId: string;
+          generationId: string;
+          streamArgs: StreamQueryArgs;
+        },
+      ): Promise<LiveOutputReadResult> =>
+        // Component IDs cross the installation boundary as strings. The
+        // component's V6 validator has already established this stream ID's
+        // table identity, so restore that type for useStream compatibility.
+        ctx.runQuery(
+          runs.readLiveOutput,
+          args,
+        ) as Promise<LiveOutputReadResult>,
       list: (
         ctx: QueryCtx | MutationCtx | ActionCtx,
         args: { threadId: string; paginationOpts: PaginationOptions },
@@ -168,9 +215,7 @@ export class Agent<ConfigValidator extends RequiredValueValidator> {
   }
 }
 
-export type {
-  Message,
-  MessageDoc,
-  ThreadDoc,
-} from "./validators.js";
+export type { Message, MessageDoc, ThreadDoc } from "./validators.js";
 export type { ModelCallSuccess } from "./validators/v2.js";
+export { streamQueryArgsValidator } from "@convex-dev/stream";
+export type { StreamQueryArgs } from "@convex-dev/stream";

@@ -9,7 +9,7 @@ import { initConvexTest } from "./setup.test.js";
 import { digest } from "./runs.js";
 import { v } from "convex/values";
 import { vMessage } from "../validators.js";
-import { Agent } from "../index.js";
+import { Agent, appendLiveOutput } from "../index.js";
 
 const vModelInputMessage = v.object({
   id: v.string(),
@@ -28,6 +28,7 @@ export const testModel = action({
     input: v.object({ messages: v.array(vModelInputMessage) }),
     config: v.object({ revision: v.string(), value: v.any() }),
     runIdempotencyKey: v.string(),
+    liveOutput: v.object({ fence: v.number() }),
   },
   returns: v.object({
     kind: v.literal("success"),
@@ -70,6 +71,19 @@ async function setup() {
 }
 
 describe("v2 durable runs", () => {
+  test("live projection failures cannot poison the durable model result", async () => {
+    const runMutation = vi
+      .fn()
+      .mockRejectedValue(new Error("projection unavailable"));
+    expect(
+      await appendLiveOutput({ runMutation } as never, {} as never, {
+        generationId: "generation",
+        fence: 1,
+        text: "delta",
+      }),
+    ).toBe(false);
+  });
+
   test("the public Agent starts a typed durable Run", async () => {
     const t = initConvexTest();
     const thread = await t.mutation(api.threads.createThread, { userId: "u1" });
@@ -190,6 +204,124 @@ describe("v2 durable runs", () => {
         generationId: claim.generationId,
       }),
     ).toMatchObject({ status: "input_changed" });
+  });
+
+  test("projects fenced text through a Run-scoped opaque cursor", async () => {
+    const { t, args } = await setup();
+    const run = await t.mutation(api.runs.start, args);
+    const claim = await t.mutation(internal.runs.claim, { runId: run._id });
+    if (claim.kind !== "claimed") throw new Error("expected claim");
+    const prepared = await t.mutation(internal.runs.dispatch, {
+      generationId: claim.generationId,
+      fence: claim.fence,
+    });
+    if (prepared.kind !== "prepared")
+      throw new Error("expected prepared input");
+
+    expect(prepared.liveOutput).toEqual({ fence: claim.fence });
+    expect(
+      await t.mutation(api.runs.appendLiveOutput, {
+        generationId: claim.generationId,
+        fence: prepared.liveOutput.fence,
+        text: "partial reply",
+      }),
+    ).toBe(true);
+    expect(
+      await t.mutation(api.runs.appendLiveOutput, {
+        generationId: claim.generationId,
+        fence: prepared.liveOutput.fence - 1,
+        text: "stale reply",
+      }),
+    ).toBe(false);
+    expect(
+      await t.mutation(api.runs.appendLiveOutput, {
+        generationId: claim.generationId,
+        fence: prepared.liveOutput.fence,
+        text: " continued",
+      }),
+    ).toBe(true);
+
+    const firstPage = await t.query(api.runs.readLiveOutput, {
+      runId: run._id,
+      generationId: claim.generationId,
+      streamArgs: { cursor: null, numItems: 1 },
+    });
+    expect(firstPage).toMatchObject({
+      page: [{ event: "partial reply" }],
+      caughtUp: false,
+      attempt: 0,
+      status: "streaming",
+    });
+    const secondPage = await t.query(api.runs.readLiveOutput, {
+      runId: run._id,
+      generationId: claim.generationId,
+      streamArgs: { cursor: firstPage.continueCursor, numItems: 1 },
+    });
+    expect(secondPage).toMatchObject({
+      page: [{ event: " continued" }],
+      caughtUp: false,
+      attempt: 0,
+      status: "streaming",
+      streamId: firstPage.streamId,
+    });
+    expect(
+      await t.query(api.runs.readLiveOutput, {
+        runId: run._id,
+        generationId: claim.generationId,
+        streamArgs: { cursor: secondPage.continueCursor, numItems: 1 },
+      }),
+    ).toMatchObject({ page: [], caughtUp: true, status: "streaming" });
+
+    const otherThread = await t.mutation(api.threads.createThread, {
+      userId: "u1",
+    });
+    const otherRun = await t.mutation(api.runs.start, {
+      ...args,
+      threadId: otherThread._id as Id<"threads">,
+      idempotencyKey: "other-live-output",
+    });
+    const otherGenerationId = otherRun.activeGenerationId!;
+    await expect(
+      t.query(api.runs.readLiveOutput, {
+        runId: otherRun._id,
+        generationId: otherGenerationId,
+        streamArgs: { cursor: firstPage.continueCursor, numItems: 1 },
+      }),
+    ).rejects.toThrow();
+
+    await t.mutation(internal.runs.failKnown, {
+      generationId: claim.generationId,
+      fence: claim.fence,
+      code: "provider_error",
+      message: "provider stopped",
+    });
+    // The read facade reflects durable terminal state immediately, even if
+    // the disposable Stream settlement callback has not run yet.
+    expect(
+      await t.query(api.runs.readLiveOutput, {
+        runId: run._id,
+        generationId: claim.generationId,
+        streamArgs: { cursor: null, numItems: 10 },
+      }),
+    ).toMatchObject({ status: "failed", caughtUp: true });
+    await t.mutation(internal.runs.settleLiveOutput, {
+      generationId: claim.generationId,
+      status: "failed",
+      error: "provider_error: provider stopped",
+    });
+    // Terminal streams remain readable through the reconnect grace period;
+    // expiry later starts the package-managed bounded deletion drain.
+    expect(
+      await t.query(api.runs.readLiveOutput, {
+        runId: run._id,
+        generationId: claim.generationId,
+        streamArgs: { cursor: null, numItems: 10 },
+      }),
+    ).toMatchObject({
+      page: [{ event: "partial reply" }, { event: " continued" }],
+      caughtUp: true,
+      status: "failed",
+    });
   });
 
   test("semantic digests preserve Convex special values", async () => {
@@ -1022,6 +1154,13 @@ describe("v2 durable runs", () => {
     );
     expect(canceled?.watchdogEpoch).toBe(unknown!.watchdogEpoch + 1);
     expect(canceled?.watchdogDeadline).toBeUndefined();
+    expect(
+      await t.mutation(api.runs.appendLiveOutput, {
+        generationId: claim.generationId,
+        fence: claim.fence,
+        text: "must not commit after cancellation",
+      }),
+    ).toBe(false);
     const output = {
       message: { role: "assistant" as const, content: "late" },
       text: "late",

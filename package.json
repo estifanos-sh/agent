@@ -65,11 +65,14 @@
       "default": "./dist/component/convex.config.js"
     }
   },
+  "dependencies": {
+    "@convex-dev/stream": "https://pkg.pr.new/get-convex/stream/@convex-dev/stream@d04795d"
+  },
   "peerDependencies": {
     "ai": "^7.0.0",
-    "convex": "^1.32.0",
+    "convex": "^1.43.0",
     "convex-helpers": "^0.1.114",
-    "convex-test": "^0.0.53"
+    "convex-test": "^0.0.55"
   },
   "peerDependenciesMeta": {
     "convex-test": {
