@@ -17,15 +17,10 @@
   ],
   "type": "module",
   "scripts": {
-    "setup": "node setup.cjs --init",
-    "dev": "convex dev --start 'npm run dev:build'",
-    "dev:frontend": "cd example && vite --clearScreen false",
-    "dev:build": "chokidar 'tsconfig*.json' 'src/**/*.ts' -i '**/*.test.ts' -c 'npm run build:codegen' --initial",
-    "predev": "convex init && npm run build:codegen",
     "build": "tsc --project ./tsconfig.build.json",
-    "build:codegen": "npx convex codegen --component-dir ./src/component && npm run build",
-    "build:clean": "rm -rf dist *.tsbuildinfo && npm run build:codegen",
-    "typecheck": "tsc --noEmit && tsc -p example && tsc -p example/convex",
+    "build:codegen": "pnpm exec convex codegen --component-dir ./src/component && pnpm run build",
+    "build:clean": "rm -rf dist *.tsbuildinfo && pnpm run build:codegen",
+    "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run --typecheck",
     "test:watch": "vitest --typecheck --clearScreen false",
@@ -38,24 +33,26 @@
   },
   "files": [
     "dist",
-    "src",
     "MIGRATION.md"
   ],
   "exports": {
     "./package.json": "./package.json",
     ".": {
-      "types": "./dist/vercel/index.d.ts",
-      "default": "./dist/vercel/index.js"
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
     },
     "./validators": {
-      "types": "./dist/validators.d.ts",
-      "default": "./dist/validators.js"
+      "types": "./dist/validators/v2.d.ts",
+      "default": "./dist/validators/v2.js"
     },
-    "./react": {
-      "types": "./dist/react/index.d.ts",
-      "default": "./dist/react/index.js"
+    "./vercel": {
+      "types": "./dist/vercel/v2.d.ts",
+      "default": "./dist/vercel/v2.js"
     },
-    "./test": "./src/test.ts",
+    "./test": {
+      "types": "./dist/test.d.ts",
+      "default": "./dist/test.js"
+    },
     "./_generated/component.js": {
       "types": "./dist/component/_generated/component.d.ts"
     },
@@ -69,15 +66,13 @@
     }
   },
   "peerDependencies": {
-    "@ai-sdk/provider": "^4.0.0",
-    "@ai-sdk/provider-utils": "^5.0.0",
     "ai": "^7.0.0",
     "convex": "^1.32.0",
     "convex-helpers": "^0.1.114",
-    "react": "^18.3.1 || ^19.0.0"
+    "convex-test": "^0.0.53"
   },
   "peerDependenciesMeta": {
-    "react": {
+    "convex-test": {
       "optional": true
     }
   },
@@ -113,7 +108,6 @@
     "@vitejs/plugin-react": "4.7.0",
     "ai": "7.0.28",
     "autoprefixer": "10.4.27",
-    "chokidar-cli": "3.0.0",
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",
     "convex": "1.43.0",
@@ -147,8 +141,8 @@
     "vitest": "4.1.0",
     "zod": "3.25.76"
   },
-  "types": "./dist/vercel/index.d.ts",
-  "module": "./dist/vercel/index.js",
+  "types": "./dist/index.d.ts",
+  "module": "./dist/index.js",
   "optionalDependencies": {
     "@ungap/structured-clone": "^1.3.0"
   },

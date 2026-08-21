@@ -1,5 +1,12 @@
 # Changelog
 
+## Agent v2 (unreleased)
+
+- Breaking: replace the v1 Agent API with durable thread-bound Runs.
+- Add `Agent` namespaces for threads, canonical messages, and Runs.
+- Require Convex `^1.32.0` and convex-helpers `^0.1.114`.
+- Keep existing stored threads and messages readable.
+
 ## 0.7.1
 
 - Persists oversized streamed files (#307)

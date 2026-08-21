@@ -1,5 +1,12 @@
 # CLAUDE.md
 
+> **Agent 2.0 alpha:** the supported public surface is the root `Agent` Run
+> API, `validators`, and `vercel` converter. V1 adapter, React, and example
+> sources remain frozen migration context and are excluded from V2 root/package
+> entrypoints. Component-level V1 stream producer and reader endpoints remain
+> shipped and tested only to safely drain persisted streams until the dedicated
+> `@convex-dev/stream` slice replaces them; they are not the Agent Run runtime.
+
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## Project Overview
@@ -10,23 +17,27 @@ Documentation: [Convex Agent Docs](https://docs.convex.dev/agents)
 
 ## Commands
 
-### Development
-```bash
-npm run dev          # Run backend + frontend + build watch concurrently
-npm run build        # TypeScript build (tsc --project ./tsconfig.build.json)
+### Build
+```sh
+vp run build          # Build the published V2 surface
+pnpm run build:codegen # Regenerate component bindings, then build
 ```
 
 ### Testing
-```bash
-npm test             # Run tests with typecheck (vitest run --typecheck)
-npm run test:watch   # Watch mode (vitest --typecheck)
+```sh
+vp run test            # Run V2 plus component/stream compatibility tests
+pnpm run test:watch    # Watch mode
 ```
 
 ### Code Quality
-```bash
-npm run lint         # ESLint
-npm run typecheck    # Full TypeScript validation including example/convex
+```sh
+vp run lint
+vp run typecheck      # Full retained src/ validation; frozen example excluded
 ```
+
+The V1 example's removed `setup` and `dev` scripts are intentionally
+unavailable in this alpha. Do not start a development server for routine
+validation.
 
 ## Architecture
 

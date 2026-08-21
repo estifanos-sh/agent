@@ -87,20 +87,21 @@ export default [
   {
     ignores: [
       "dist/**",
-      "example/dist/**",
       "playground/dist/**",
       "*.config.js",
-      "setup.cjs",
-      "example/**/*.config.{cjs,js,ts}",
       "playground/**/*.config.{js,ts}",
       "playground/bin/agent-playground.cjs",
+      // The checked-in V1 demo is intentionally frozen during the incremental
+      // V2 rollout. It is not part of this release slice's quality gate.
+      "example/**",
+      "setup.cjs",
       "**/_generated/",
     ],
   },
   {
     files: [
       "src/**/*.{js,mjs,cjs,ts,tsx}",
-      "example/**/*.{js,mjs,cjs,ts,tsx}",
+      "example/convex/**/*.{ts,tsx}",
       "playground/**/*.{js,mjs,cjs,ts,tsx}",
     ],
     languageOptions: {
@@ -108,7 +109,6 @@ export default [
       parserOptions: {
         project: [
           "./tsconfig.json",
-          "./example/tsconfig.json",
           "./example/convex/tsconfig.json",
           "./playground/tsconfig.app.json",
           "./playground/tsconfig.node.json",
@@ -161,7 +161,6 @@ export default [
     files: [
       "src/react/**/*.{ts,tsx}",
       "src/vercel/react/**/*.{ts,tsx}",
-      "example/ui/**/*.{ts,tsx}",
       "playground/src/**/*.{ts,tsx}",
     ],
     languageOptions: {
