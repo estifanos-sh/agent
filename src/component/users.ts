@@ -16,6 +16,8 @@ import {
 } from "./_generated/server.js";
 import { deleteMessage } from "./messages.js";
 import { deleteStreamsPageForThreadId } from "./streams.js";
+import { deleteRunsPageForThreadId } from "./runs.js";
+import { deleteThreadIfEmpty, markThreadDeleting } from "./threadLifecycle.js";
 import { schema, v } from "./schema.js";
 
 // Note: it only searches for users with threads
@@ -44,6 +46,8 @@ export const deleteAllForUserId = action({
     let threadInProgress = null;
     let messagesCursor = null;
     let streamsInProgress = false;
+    let runsInProgress = false;
+    let runsRunId: Id<"runs"> | undefined = undefined;
     let streamOrder = undefined;
     let deltaCursor = undefined;
     let isDone = false;
@@ -56,6 +60,8 @@ export const deleteAllForUserId = action({
           threadInProgress,
           threadsCursor,
           streamsInProgress,
+          runsInProgress,
+          runsRunId,
           streamOrder,
           deltaCursor,
         },
@@ -64,6 +70,8 @@ export const deleteAllForUserId = action({
       threadInProgress = result.threadInProgress;
       threadsCursor = result.threadsCursor;
       streamsInProgress = result.streamsInProgress ?? false;
+      runsInProgress = result.runsInProgress ?? false;
+      runsRunId = result.runsRunId;
       streamOrder = result.streamOrder;
       deltaCursor = result.deltaCursor;
       isDone = result.isDone;
@@ -83,6 +91,8 @@ export const deleteAllForUserIdAsync = mutation({
       threadsCursor: null,
       threadInProgress: null,
       streamsInProgress: false,
+      runsInProgress: false,
+      runsRunId: undefined,
       streamOrder: undefined,
       deltaCursor: undefined,
     });
@@ -97,6 +107,8 @@ const deleteAllArgs = {
   threadsCursor: nullable(v.string()),
   threadInProgress: nullable(v.id("threads")),
   streamsInProgress: v.optional(v.boolean()),
+  runsInProgress: v.optional(v.boolean()),
+  runsRunId: v.optional(v.id("runs")),
   streamOrder: v.optional(v.number()),
   deltaCursor: v.optional(v.string()),
 };
@@ -106,6 +118,8 @@ const deleteAllReturns = {
   threadInProgress: nullable(v.id("threads")),
   messagesCursor: nullable(v.string()),
   streamsInProgress: v.optional(v.boolean()),
+  runsInProgress: v.optional(v.boolean()),
+  runsRunId: v.optional(v.id("runs")),
   streamOrder: v.optional(v.number()),
   deltaCursor: v.optional(v.string()),
   isDone: v.boolean(),
@@ -130,6 +144,8 @@ async function deleteAllForUserIdAsyncHandler(
       threadsCursor: result.threadsCursor,
       threadInProgress: result.threadInProgress,
       streamsInProgress: result.streamsInProgress ?? false,
+      runsInProgress: result.runsInProgress ?? false,
+      runsRunId: result.runsRunId,
       streamOrder: result.streamOrder,
       deltaCursor: result.deltaCursor,
     });
@@ -150,8 +166,19 @@ async function deletePageForUserId(
   let threadsCursor: string | null = args.threadsCursor;
   let messagesCursor: string | null = args.messagesCursor;
   let streamsInProgress: boolean = args.streamsInProgress ?? false;
+  // A continuation produced before Run cleanup existed has a current thread
+  // but no `runsInProgress` marker. Treat that shape as entering the Run
+  // phase, rather than letting it delete Messages and the parent around a
+  // still-live Generation.
+  let runsInProgress: boolean =
+    args.runsInProgress ?? threadInProgress !== null;
+  let runsRunId: Id<"runs"> | undefined = args.runsRunId;
   let streamOrder: number | undefined = args.streamOrder;
   let deltaCursor: string | undefined = args.deltaCursor;
+
+  // Continuations may be retried with a saved thread id; keep the tombstone
+  // invariant even when this mutation did not select the thread itself.
+  if (threadInProgress) await markThreadDeleting(ctx, threadInProgress);
 
   // Phase 1: Get a thread to work on if we don't have one
   if (!threadsCursor || !threadInProgress) {
@@ -166,8 +193,13 @@ async function deletePageForUserId(
     threadsCursor = threads.continueCursor;
     if (threads.page.length > 0) {
       threadInProgress = threads.page[0]._id;
+      // This selection and tombstone must be one mutation. Otherwise a Run
+      // can be created in the gap before the next deletion continuation.
+      await markThreadDeleting(ctx, threadInProgress);
       messagesCursor = null;
       streamsInProgress = false;
+      runsInProgress = true;
+      runsRunId = undefined;
       streamOrder = undefined;
       deltaCursor = undefined;
     } else {
@@ -177,8 +209,35 @@ async function deletePageForUserId(
         threadInProgress,
         messagesCursor,
         streamsInProgress,
+        runsInProgress,
+        runsRunId,
         streamOrder,
         deltaCursor,
+      };
+    }
+  }
+
+  // Runs are deleted ahead of Messages. Their staged outputs are file owners;
+  // dropping messages first would let a late provider result recreate state in
+  // a thread that is being torn down.
+  if (runsInProgress) {
+    const runs = await deleteRunsPageForThreadId(ctx, {
+      threadId: threadInProgress!,
+      runId: runsRunId,
+    });
+    runsInProgress = !runs.isDone;
+    runsRunId = runs.isDone ? undefined : runs.runId;
+    if (runsInProgress) {
+      return {
+        messagesCursor,
+        threadsCursor,
+        threadInProgress,
+        streamsInProgress,
+        runsInProgress,
+        runsRunId,
+        streamOrder,
+        deltaCursor,
+        isDone: false,
       };
     }
   }
@@ -212,6 +271,8 @@ async function deletePageForUserId(
       threadsCursor,
       threadInProgress,
       streamsInProgress,
+      runsInProgress,
+      runsRunId,
       streamOrder,
       deltaCursor,
       isDone: false,
@@ -226,11 +287,26 @@ async function deletePageForUserId(
   });
 
   if (streamResult.isDone) {
-    // Streams are done, delete the thread and reset for next thread
-    await ctx.db.delete("threads", threadInProgress);
+    // Do not remove the parent until a final aggregate read finds no legacy
+    // children. If it finds one, restart every phase under the tombstone.
+    if (!(await deleteThreadIfEmpty(ctx, threadInProgress!))) {
+      return {
+        messagesCursor: null,
+        threadsCursor,
+        threadInProgress,
+        streamsInProgress: false,
+        runsInProgress: true,
+        runsRunId: undefined,
+        streamOrder: undefined,
+        deltaCursor: undefined,
+        isDone: false,
+      };
+    }
     threadInProgress = null;
     messagesCursor = null;
     streamsInProgress = false;
+    runsInProgress = false;
+    runsRunId = undefined;
     streamOrder = undefined;
     deltaCursor = undefined;
   } else {
@@ -244,6 +320,8 @@ async function deletePageForUserId(
     threadsCursor,
     threadInProgress,
     streamsInProgress,
+    runsInProgress,
+    runsRunId,
     streamOrder,
     deltaCursor,
     isDone: false,

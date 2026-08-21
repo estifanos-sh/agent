@@ -4,12 +4,21 @@ import { convexTest } from "convex-test";
 import { describe, expect, test, vi } from "vitest";
 import { api } from "./_generated/api.js";
 import type { Id } from "./_generated/dataModel.js";
-import { getMaxMessage } from "./messages.js";
+import {
+  getMaxMessage,
+  isConvexDocumentTooLarge,
+  MAX_CONVEX_DOCUMENT_BYTES,
+} from "./messages.js";
 import { timeoutStreamHandler } from "./streams.js";
 import schema from "./schema.js";
 import { initConvexTest, modules } from "./setup.test.js";
 
 describe("agent", () => {
+  test("treats the exact Convex document limit as too large", () => {
+    expect(isConvexDocumentTooLarge(MAX_CONVEX_DOCUMENT_BYTES - 1)).toBe(false);
+    expect(isConvexDocumentTooLarge(MAX_CONVEX_DOCUMENT_BYTES)).toBe(true);
+  });
+
   test("getMaxMessage works for threads", async () => {
     const t = initConvexTest();
     const thread = await t.mutation(api.threads.createThread, {

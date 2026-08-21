@@ -11,6 +11,7 @@ import {
   vProviderOptions,
   vProviderMetadata,
   vReasoningDetails,
+  vSuccessfulAssistantMessageWithMetadataInternal,
 } from "../validators.js";
 import { typedV } from "convex-helpers/validators";
 import vectorTables, { vVectorId } from "./vector/tables.js";
@@ -21,6 +22,10 @@ export const schema = defineSchema({
     title: v.optional(v.string()),
     summary: v.optional(v.string()),
     status: vThreadStatus,
+    // Private deletion tombstone. A deletion marks this before it begins
+    // paginating dependent tables so a new Run cannot outlive its thread.
+    // It is deliberately optional: all deployed pre-v2 threads remain valid.
+    deleting: v.optional(v.boolean()),
     // DEPRECATED
     defaultSystemPrompt: v.optional(v.string()),
     parentThreadIds: v.optional(v.array(v.id("threads"))),
@@ -82,6 +87,79 @@ export const schema = defineSchema({
     })
     // Allows finding messages by vector embedding id
     .index("embeddingId_threadId", ["embeddingId", "threadId"]),
+
+  runs: defineTable({
+    threadId: v.id("threads"),
+    idempotencyKey: v.string(),
+    status: v.union(
+      v.literal("queued"),
+      v.literal("running"),
+      v.literal("completed"),
+      v.literal("failed"),
+      v.literal("canceled"),
+      v.literal("requires_attention"),
+    ),
+    promptMessageId: v.id("messages"),
+    activeGenerationId: v.optional(v.id("generations")),
+    finalMessageId: v.optional(v.id("messages")),
+    cancelRequested: v.boolean(),
+    agentName: v.string(),
+    error: v.optional(v.string()),
+  })
+    .index("threadId_idempotencyKey", ["threadId", "idempotencyKey"])
+    .index("threadId_status", ["threadId", "status"])
+    .index("threadId", ["threadId"]),
+
+  generations: defineTable({
+    runId: v.id("runs"),
+    inputId: v.id("generationInputs"),
+    sequence: v.number(),
+    status: v.union(
+      v.literal("queued"),
+      v.literal("dispatching"),
+      v.literal("outcome_unknown"),
+      v.literal("output_ready"),
+      v.literal("completed"),
+      v.literal("failed"),
+      v.literal("input_changed"),
+      v.literal("canceled"),
+    ),
+    modelHandle: v.string(),
+    modelRevision: v.string(),
+    modelConfig: v.any(),
+    fence: v.number(),
+    attempt: v.number(),
+    // A Generation is the provider invocation identity. The Run key identifies
+    // user intent; this key identifies one provider call within that intent.
+    invocationKey: v.string(),
+    leaseExpiresAt: v.optional(v.number()),
+    // Scheduled watchdogs cannot be reliably deduplicated after a crash. An
+    // epoch makes all older callbacks harmless while retaining one current
+    // logical deadline.
+    watchdogEpoch: v.number(),
+    watchdogDeadline: v.optional(v.number()),
+    error: v.optional(v.string()),
+  }).index("runId_sequence", ["runId", "sequence"]),
+
+  // Output is deliberately separate from modelConfig. It owns its referenced
+  // files until canonical Message insertion transfers that ownership.
+  generationOutputs: defineTable({
+    generationId: v.id("generations"),
+    output: vSuccessfulAssistantMessageWithMetadataInternal,
+    outputDigest: v.string(),
+  }).index("generationId", ["generationId"]),
+
+  generationInputs: defineTable({
+    threadId: v.id("threads"),
+    throughMessageId: v.id("messages"),
+    throughOrder: v.number(),
+    throughStepOrder: v.number(),
+    messageCount: v.number(),
+    messageBytes: v.number(),
+    messageDigest: v.string(),
+    selectionVersion: v.literal("thread-through/v2"),
+    selectionLimit: v.number(),
+  }),
 
   // Status: if it's done, it's deleted, then deltas are vacuumed
   streamingMessages: defineTable({
