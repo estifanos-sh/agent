@@ -190,21 +190,25 @@ export class Agent<ConfigValidator extends RequiredValueValidator> {
         ctx: QueryCtx | MutationCtx | ActionCtx,
         args: { generationId: string },
       ) => ctx.runQuery(runs.getGeneration, args),
-      readLiveOutput: (
+      readLiveOutput: async (
         ctx: QueryCtx | MutationCtx | ActionCtx,
         args: {
           runId: string;
-          generationId: string;
           streamArgs: StreamQueryArgs;
         },
-      ): Promise<LiveOutputReadResult> =>
+      ): Promise<LiveOutputReadResult> => {
+        const run = await ctx.runQuery(runs.get, { runId: args.runId });
+        if (!run) throw new Error("Run not found");
+        if (!run.activeGenerationId)
+          throw new Error("Run has no active Generation");
         // Component IDs cross the installation boundary as strings. The
         // component's V6 validator has already established this stream ID's
         // table identity, so restore that type for useStream compatibility.
-        ctx.runQuery(
-          runs.readLiveOutput,
-          args,
-        ) as Promise<LiveOutputReadResult>,
+        return ctx.runQuery(runs.readLiveOutput, {
+          ...args,
+          generationId: run.activeGenerationId,
+        }) as Promise<LiveOutputReadResult>;
+      },
       list: (
         ctx: QueryCtx | MutationCtx | ActionCtx,
         args: { threadId: string; paginationOpts: PaginationOptions },

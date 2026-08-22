@@ -1,8 +1,9 @@
 # Migrating to Agent v2
 
 Agent 2.0 replaces the public API with a durable Run model. Existing stored
-threads and messages remain readable. V1 generation, streaming, tool, React,
-and HTTP exports are intentionally absent from this alpha.
+threads and messages remain readable. V1 generation, tool, and HTTP exports
+are intentionally absent from this alpha. V2 React live output is Run-oriented
+and uses an app-owned authorized Convex query.
 
 The component temporarily retains V1 stream producer, reader, and cleanup
 addresses so persisted streams can continue and clean up safely. They are not
@@ -28,6 +29,11 @@ stored Messages and returns one of three durable outcomes:
 `agent.runs.get`, `agent.runs.getGeneration`, and `agent.messages.list` expose
 the Run and canonical messages. `recentMessages` defaults to 100 and accepts
 an integer from 1 through 256.
+
+For live text, wrap `agent.runs.readLiveOutput` in an authorized application
+query and pass it to `useRunLiveOutput` from `@convex-dev/agent/react`. Always
+render terminal output from canonical Messages; the Stream V6 projection may
+expire or be deleted. See [`docs/v2-live-output.md`](./docs/v2-live-output.md).
 
 ## Historical V1 migration notes
 

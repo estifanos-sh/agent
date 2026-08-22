@@ -1,4 +1,8 @@
-import { Agent } from "@convex-dev/agent";
+import {
+  Agent,
+  liveOutputReadResultValidator,
+  streamQueryArgsValidator,
+} from "@convex-dev/agent";
 import { vMessageDoc, vPaginationResult } from "@convex-dev/agent/validators";
 import { paginationOptsValidator } from "convex/server";
 import { ConvexError, v } from "convex/values";
@@ -99,6 +103,21 @@ export const getRun = query({
       finalMessageId: run.finalMessageId,
       error: run.error,
     };
+  },
+});
+
+/** Browser-facing live output: authorize the Run, then delegate the V6 read. */
+export const getRunLiveOutput = query({
+  args: {
+    runId: v.string(),
+    streamArgs: streamQueryArgsValidator,
+  },
+  returns: liveOutputReadResultValidator,
+  handler: async (ctx, args) => {
+    const run = await supportAgent.runs.get(ctx, { runId: args.runId });
+    if (!run) throw new ConvexError("Run not found");
+    await requireThreadAccess(ctx, run.threadId);
+    return supportAgent.runs.readLiveOutput(ctx, args);
   },
 });
 
