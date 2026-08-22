@@ -281,13 +281,13 @@ describe("v2 durable runs", () => {
       idempotencyKey: "other-live-output",
     });
     const otherGenerationId = otherRun.activeGenerationId!;
-    await expect(
-      t.query(api.runs.readLiveOutput, {
-        runId: otherRun._id,
-        generationId: otherGenerationId,
-        streamArgs: { cursor: firstPage.continueCursor, numItems: 1 },
-      }),
-    ).rejects.toThrow();
+    const rebound = await t.query(api.runs.readLiveOutput, {
+      runId: otherRun._id,
+      generationId: otherGenerationId,
+      streamArgs: { cursor: firstPage.continueCursor, numItems: 1 },
+    });
+    expect(rebound.streamId).not.toBe(firstPage.streamId);
+    expect(rebound).toMatchObject({ page: [], caughtUp: true });
 
     await t.mutation(internal.runs.failKnown, {
       generationId: claim.generationId,

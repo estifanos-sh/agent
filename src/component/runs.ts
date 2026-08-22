@@ -1,4 +1,7 @@
-import { streamQueryArgsValidator } from "@convex-dev/stream";
+import {
+  streamQueryArgsValidator,
+  tryDecodeStreamReadCursor,
+} from "@convex-dev/stream";
 import { assert } from "convex-helpers";
 import { paginator } from "convex-helpers/server/pagination";
 import {
@@ -593,9 +596,18 @@ export const readLiveOutput = query({
       stream && stream.status !== "deleting",
       "Live output is no longer available",
     );
+    const decodedCursor = tryDecodeStreamReadCursor(args.streamArgs.cursor);
     const read = await generationText.read(ctx, {
       streamId,
       ...args.streamArgs,
+      // A Run can move to another Generation while a browser still holds the
+      // previous projection's V6 cursor. Start the newly active projection at
+      // its beginning; the client reconciler will observe the new stream id
+      // and revision-fence its local buffer. Cursors remain package-owned.
+      cursor:
+        decodedCursor && decodedCursor.streamId !== streamId
+          ? null
+          : args.streamArgs.cursor,
     });
     const { error: _streamError, ...base } = read;
     if (generation.status === "completed")
