@@ -5,6 +5,7 @@ export default defineConfig({
     environment: "edge-runtime",
     include: [
       "src/component/**/*.test.ts",
+      "src/react/**/*.test.ts",
       "src/streaming/**/*.test.ts",
       "src/vercel/v2.test.ts",
       "src/validators.test.ts",

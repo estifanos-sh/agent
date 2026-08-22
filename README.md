@@ -189,7 +189,7 @@ export const send = mutation({
 ```
 
 See [the migration guide](./MIGRATION.md) for the API break and
-[`example/v2`](./example/v2) for a minimal backend-only example. The existing
+[`example/v2`](./example/v2) for a minimal Run and React example. The existing
 [`example/`](./example) application is retained as a frozen V1 artifact while
 its UI and integration surface are migrated in later slices.
 
@@ -197,3 +197,7 @@ V2 live text uses `@convex-dev/stream` as a disposable Generation projection;
 the canonical assistant Message remains the durable result. The component still
 ships and tests its V1 stream endpoints for compatibility with persisted data,
 but they are not root Agent APIs and are not used by the V2 Run runtime.
+Applications expose an authorized Run-keyed query using
+`streamQueryArgsValidator` and `liveOutputReadResultValidator`, then consume it
+with `useRunLiveOutput` from `@convex-dev/agent/react`. See
+[`docs/v2-live-output.md`](./docs/v2-live-output.md) for the complete pattern.

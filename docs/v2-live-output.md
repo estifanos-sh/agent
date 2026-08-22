@@ -1,7 +1,8 @@
-# V2 live-output backend
+# V2 live output
 
-This worktree prototypes the backend-only text projection for a durable V2
-Generation.
+V2 exposes disposable Generation text through one authorized, Run-oriented
+application query and `useRunLiveOutput`. Canonical Run and Message state remain
+the durable source of truth.
 
 ## What is implemented
 
@@ -14,9 +15,10 @@ Generation.
   fence, and text.
 - The append wrapper validates the active Run, Generation fence, and stored
   package attempt before delegating to Stream V6.
-- `runs.readLiveOutput` accepts a Run id, its active Generation id, and V6's
-  standard `streamArgs`. It resolves the private association internally and
-  returns V6's canonical read envelope for future `useStream` composition.
+- The component read accepts its private active Generation association. The
+  public `agent.runs.readLiveOutput` helper accepts only a Run id and V6's
+  standard `streamArgs`, resolves that association internally, and returns
+  V6's canonical read envelope.
 - Completion, known failure, cancellation, initial input failure, and thread
   aggregate deletion settle the transient projection. Terminal projections
   retain a five-minute reconnect grace before Stream V6 starts its bounded
@@ -42,6 +44,59 @@ Generation.
   No Agent input accepts that identity, and it is not an authorization
   capability: the consuming app authorizes Run/Thread access before calling the
   server-only Agent helper.
+
+## Authorized application query
+
+Export a query from the application, not the component. It accepts public Run
+identity and the standard V6 `streamArgs`, authorizes the Run's Thread, and only
+then delegates to Agent:
+
+```ts
+import {
+  liveOutputReadResultValidator,
+  streamQueryArgsValidator,
+} from "@convex-dev/agent";
+import { ConvexError, v } from "convex/values";
+import { query } from "./_generated/server.js";
+
+export const getRunLiveOutput = query({
+  args: { runId: v.string(), streamArgs: streamQueryArgsValidator },
+  returns: liveOutputReadResultValidator,
+  handler: async (ctx, args) => {
+    const run = await agent.runs.get(ctx, { runId: args.runId });
+    if (!run) throw new ConvexError("Run not found");
+    await requireThreadAccess(ctx, run.threadId);
+    return agent.runs.readLiveOutput(ctx, args);
+  },
+});
+```
+
+The browser receives neither the component's Generation id nor its append fence.
+If a later Generation becomes active, the server starts the new projection from
+its beginning and the hook revision-fences the V6 buffer.
+
+## React integration and durable fallback
+
+Pass reactive Run status and canonical assistant text into the hook. Settled Run
+states stop the live subscription, force typing false, and prefer the canonical
+Message. This makes expiry or deletion of all stream rows harmless.
+
+```tsx
+const run = useQuery(api.agent.getRun, { runId });
+const output = useRunLiveOutput(
+  api.agent.getRunLiveOutput,
+  run ? { runId } : "skip",
+  { runStatus: run?.status, fallbackText: finalMessage?.text },
+);
+
+return <p aria-live="polite">{output.text}</p>;
+```
+
+`useRunLiveOutput` composes with Stream V6's buffer, opaque continuation cursor,
+reconciliation, retention limits, and Convex subscription. It adds no polling
+loop or effect-owned network lifecycle. `requires_attention` is settled for live
+presentation, but a later canonical Run/Message update still renders through the
+reactive fallback.
 
 ## Dependency baseline
 

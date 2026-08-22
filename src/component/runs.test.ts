@@ -324,6 +324,65 @@ describe("v2 durable runs", () => {
     });
   });
 
+  test("deleting every live-output row leaves canonical completion intact", async () => {
+    const { t, args, thread } = await setup();
+    const run = await t.mutation(api.runs.start, {
+      ...args,
+      idempotencyKey: "delete-live-output",
+    });
+    const claim = await t.mutation(internal.runs.claim, { runId: run._id });
+    if (claim.kind !== "claimed") throw new Error("expected claim");
+    await t.mutation(internal.runs.dispatch, {
+      generationId: claim.generationId,
+      fence: claim.fence,
+    });
+    await t.mutation(api.runs.appendLiveOutput, {
+      generationId: claim.generationId,
+      fence: claim.fence,
+      text: "disposable",
+    });
+    await t.mutation(internal.runs.stageOutput, {
+      generationId: claim.generationId,
+      fence: claim.fence,
+      output: {
+        message: { role: "assistant", content: "canonical" },
+        text: "canonical",
+      },
+    });
+    await t.mutation(internal.runs.finalizeOutput, {
+      generationId: claim.generationId,
+      fence: claim.fence,
+    });
+    const generation = await t.run((ctx) =>
+      ctx.db.get("generations", claim.generationId),
+    );
+    const streamId = generation!.liveOutputStreamId!;
+    await t.run((ctx) =>
+      ctx.db.patch("generationText", streamId, { expiresAt: 0 }),
+    );
+    await t.mutation(internal.runs.expireLiveOutput, { streamId });
+
+    expect(
+      await t.run((ctx) => ctx.db.get("generationText", streamId)),
+    ).toBeNull();
+    expect(
+      await t.run((ctx) => ctx.db.query("generationTextEvents").collect()),
+    ).toEqual([]);
+    expect(await t.query(api.runs.get, { runId: run._id })).toMatchObject({
+      status: "completed",
+      finalMessageId: expect.any(String),
+    });
+    const messages = await t.query(api.messages.listMessagesByThreadId, {
+      threadId: thread._id as Id<"threads">,
+      order: "asc",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+    expect(messages.page.at(-1)?.message).toEqual({
+      role: "assistant",
+      content: "canonical",
+    });
+  });
+
   test("semantic digests preserve Convex special values", async () => {
     const bytes = new Uint8Array([1, 2, 3]).buffer;
     const digestA = await digest({

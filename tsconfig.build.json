@@ -8,6 +8,8 @@
     "src/shared.ts",
     "src/client/**/*.ts",
     "src/component/**/*.ts",
+    "src/react/index.ts",
+    "src/react/useRunLiveOutput.ts",
     "src/streaming/**/*.ts",
     "src/vercel/v2.ts"
   ],

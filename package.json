@@ -45,6 +45,10 @@
       "types": "./dist/validators/v2.d.ts",
       "default": "./dist/validators/v2.js"
     },
+    "./react": {
+      "types": "./dist/react/index.d.ts",
+      "default": "./dist/react/index.js"
+    },
     "./vercel": {
       "types": "./dist/vercel/v2.d.ts",
       "default": "./dist/vercel/v2.js"
@@ -72,10 +76,14 @@
     "ai": "^7.0.0",
     "convex": "^1.43.0",
     "convex-helpers": "^0.1.114",
-    "convex-test": "^0.0.55"
+    "convex-test": "^0.0.55",
+    "react": "^18.3.1 || ^19.0.0"
   },
   "peerDependenciesMeta": {
     "convex-test": {
+      "optional": true
+    },
+    "react": {
       "optional": true
     }
   },
