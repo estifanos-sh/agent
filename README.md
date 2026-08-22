@@ -59,11 +59,13 @@ export const vModelConfig = v.object({ model: v.string() });
 ```ts
 // convex/model.ts
 import { openai } from "@ai-sdk/openai";
+import { appendLiveOutput } from "@convex-dev/agent";
 import { toModelMessages } from "@convex-dev/agent/vercel";
 import { vMessage, vModelCallSuccess } from "@convex-dev/agent/validators";
-import { generateText } from "ai";
+import { streamText } from "ai";
 import { v } from "convex/values";
 import { internalAction } from "./_generated/server.js";
+import { components } from "./_generated/api.js";
 import { vModelConfig } from "./modelConfig.js";
 
 const vModelInputMessage = v.object({
@@ -83,6 +85,7 @@ export const generate = internalAction({
     input: v.object({ messages: v.array(vModelInputMessage) }),
     config: v.object({ revision: v.string(), value: vModelConfig }),
     runIdempotencyKey: v.string(),
+    liveOutput: v.object({ fence: v.number() }),
   },
   returns: v.union(
     v.object({
@@ -102,7 +105,7 @@ export const generate = internalAction({
       }),
     }),
   ),
-  handler: async (_ctx, args) => {
+  handler: async (ctx, args) => {
     let model: ReturnType<typeof openai>;
     let messages: ReturnType<typeof toModelMessages>;
     try {
@@ -126,15 +129,24 @@ export const generate = internalAction({
     }
 
     try {
-      const result = await generateText({
+      const result = streamText({
         model,
         messages,
       });
+      let text = "";
+      for await (const delta of result.textStream) {
+        text += delta;
+        await appendLiveOutput(ctx, components.agent, {
+          generationId: args.generationId,
+          fence: args.liveOutput.fence,
+          text: delta,
+        });
+      }
       return {
         kind: "success" as const,
         output: {
-          message: { role: "assistant" as const, content: result.text },
-          text: result.text,
+          message: { role: "assistant" as const, content: text },
+          text,
         },
       };
     } catch (error) {
@@ -181,7 +193,7 @@ See [the migration guide](./MIGRATION.md) for the API break and
 [`example/`](./example) application is retained as a frozen V1 artifact while
 its UI and integration surface are migrated in later slices.
 
-The component temporarily ships and tests V1 stream producer and reader
-endpoints so persisted streams remain safe to drain. They are not root/package
-entrypoints or part of the Agent Run runtime; a later `@convex-dev/stream`
-slice will replace them.
+V2 live text uses `@convex-dev/stream` as a disposable Generation projection;
+the canonical assistant Message remains the durable result. The component still
+ships and tests its V1 stream endpoints for compatibility with persisted data,
+but they are not root Agent APIs and are not used by the V2 Run runtime.

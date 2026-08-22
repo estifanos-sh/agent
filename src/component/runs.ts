@@ -1,6 +1,14 @@
+import {
+  streamQueryArgsValidator,
+  tryDecodeStreamReadCursor,
+} from "@convex-dev/stream";
 import { assert } from "convex-helpers";
 import { paginator } from "convex-helpers/server/pagination";
-import { paginationOptsValidator, type FunctionHandle } from "convex/server";
+import {
+  makeFunctionReference,
+  paginationOptsValidator,
+  type FunctionHandle,
+} from "convex/server";
 import {
   convexToJson,
   getConvexSize,
@@ -34,8 +42,13 @@ import {
 } from "../validators.js";
 import { changeRefcount } from "./files.js";
 import { activeThread } from "./threadLifecycle.js";
+import { generationText } from "./liveOutput.js";
 
 const LEASE_MS = 30_000;
+// It outlives a maximum provider action, but terminal streams are shortened
+// promptly to the reconnect window below.
+const INITIAL_LIVE_OUTPUT_EXPIRY_MS = 31 * 60 * 1_000;
+const LIVE_OUTPUT_RECONNECT_GRACE_MS = 5 * 60 * 1_000;
 // The default Convex runtime permits actions to run for up to 30 minutes.
 // Once the provider boundary has been crossed, we deliberately never
 // re-dispatch it: if the action dies before recording an outcome, a human (or
@@ -53,6 +66,11 @@ const MAX_SELECTION_SHARD_BYTES = MAX_SELECTION_BYTES / 4;
 // released. Keep a generous safety margin below Convex transaction limits.
 const MAX_OUTPUT_FILE_IDS = 128;
 const SELECTION_VERSION = "thread-through/v2";
+// `defineStream.run` needs a direct maintenance reference. Keep it outside the
+// function export so generated API typing does not form a self-reference.
+const liveOutputMaintenance = makeFunctionReference<"mutation">(
+  "runs:maintainLiveOutput",
+);
 const generationStatus = v.union(
   v.literal("queued"),
   v.literal("dispatching"),
@@ -111,6 +129,8 @@ function exposeGeneration(generation: Doc<"generations">) {
     modelConfig: _c,
     inputId: _i,
     fence: _f,
+    liveOutputStreamId: _los,
+    liveOutputAttempt: _loa,
     leaseExpiresAt: _l,
     invocationKey: _ik,
     watchdogEpoch: _we,
@@ -462,6 +482,11 @@ export const start = mutation({
       selectionVersion: SELECTION_VERSION,
       selectionLimit: args.selectionLimit,
     });
+    // The projection is allocated in the same transaction as its Generation,
+    // so a reader can never bind a Run to an unrelated stream.
+    const liveOutput = await generationText.create(ctx, {
+      expiresAt: Date.now() + INITIAL_LIVE_OUTPUT_EXPIRY_MS,
+    });
     const generationId = await ctx.db.insert("generations", {
       runId,
       inputId,
@@ -472,6 +497,8 @@ export const start = mutation({
       modelConfig: args.modelConfig,
       fence: 0,
       attempt: 0,
+      liveOutputStreamId: liveOutput.streamId,
+      liveOutputAttempt: liveOutput.attempt,
       invocationKey: `${runId}:0:pending`,
       watchdogEpoch: 0,
       error: rows.kind === "limit" ? rows.message : undefined,
@@ -485,9 +512,32 @@ export const start = mutation({
         ? { status: "failed", error: rows.message }
         : {}),
     });
+    // Stream V6 only reclaims expiry when asked; this makes an abandoned
+    // active projection self-cleaning while a later terminal grace callback
+    // can safely supersede it.
+    await ctx.scheduler.runAfter(
+      INITIAL_LIVE_OUTPUT_EXPIRY_MS,
+      internal.runs.expireLiveOutput,
+      { streamId: liveOutput.streamId },
+    );
     if (rows.kind === "selected") {
       await ctx.scheduler.runAfter(0, internal.runs.drive, { runId });
       await armWatchdog(ctx, generationId, runId, 0, LEASE_MS);
+    } else {
+      await generationText.fail(ctx, {
+        streamId: liveOutput.streamId,
+        attempt: liveOutput.attempt,
+        error: { code: "input_unavailable", message: rows.message },
+      });
+      await generationText.touch(ctx, {
+        streamId: liveOutput.streamId,
+        expiresAt: Date.now() + LIVE_OUTPUT_RECONNECT_GRACE_MS,
+      });
+      await ctx.scheduler.runAfter(
+        LIVE_OUTPUT_RECONNECT_GRACE_MS,
+        internal.runs.expireLiveOutput,
+        { streamId: liveOutput.streamId },
+      );
     }
     return exposeRun((await ctx.db.get("runs", runId))!);
   },
@@ -507,6 +557,77 @@ export const getGeneration = query({
   handler: async (ctx, args) => {
     const generation = await ctx.db.get("generations", args.generationId);
     return generation ? exposeGeneration(generation) : null;
+  },
+});
+
+/**
+ * Read the active Generation's live text without accepting a caller-selected
+ * stream id. The Stream package owns the cursor format and validates that a
+ * resumed cursor remains bound to this projection and attempt.
+ */
+export const readLiveOutput = query({
+  args: {
+    runId: v.id("runs"),
+    generationId: v.id("generations"),
+    streamArgs: streamQueryArgsValidator,
+  },
+  returns: generationText.returns.read,
+  handler: async (ctx, args) => {
+    const run = await ctx.db.get("runs", args.runId);
+    assert(run, "Run not found");
+    assert(
+      run.activeGenerationId === args.generationId,
+      "Generation is not active for this Run",
+    );
+    const generation = await ctx.db.get("generations", args.generationId);
+    const streamId = generation?.liveOutputStreamId;
+    assert(
+      generation?.runId === run._id,
+      "Generation does not belong to this Run",
+    );
+    assert(
+      streamId !== undefined,
+      "Live output is unavailable for this Generation",
+    );
+    const stream = await generationText.get(ctx, {
+      streamId,
+    });
+    assert(
+      stream && stream.status !== "deleting",
+      "Live output is no longer available",
+    );
+    const decodedCursor = tryDecodeStreamReadCursor(args.streamArgs.cursor);
+    const read = await generationText.read(ctx, {
+      streamId,
+      ...args.streamArgs,
+      // A Run can move to another Generation while a browser still holds the
+      // previous projection's V6 cursor. Start the newly active projection at
+      // its beginning; the client reconciler will observe the new stream id
+      // and revision-fence its local buffer. Cursors remain package-owned.
+      cursor:
+        decodedCursor && decodedCursor.streamId !== streamId
+          ? null
+          : args.streamArgs.cursor,
+    });
+    const { error: _streamError, ...base } = read;
+    if (generation.status === "completed")
+      return { ...base, status: "done" as const };
+    if (generation.status === "canceled")
+      return { ...base, status: "canceled" as const };
+    if (
+      generation.status === "failed" ||
+      generation.status === "input_changed"
+    ) {
+      return {
+        ...base,
+        status: "failed" as const,
+        error: {
+          code: "generation_failed",
+          message: generation.error ?? "Generation failed",
+        },
+      };
+    }
+    return read;
   },
 });
 export const list = query({
@@ -550,6 +671,79 @@ export const cancel = mutation({
   },
 });
 
+/** Append provider text only while the current fenced invocation owns it. */
+export const appendLiveOutput = mutation({
+  args: {
+    generationId: v.id("generations"),
+    fence: v.number(),
+    text: v.string(),
+  },
+  returns: v.boolean(),
+  handler: async (ctx, args) => {
+    const generation = await ctx.db.get("generations", args.generationId);
+    const streamId = generation?.liveOutputStreamId;
+    const streamAttempt = generation?.liveOutputAttempt;
+    if (
+      !generation ||
+      generation.fence !== args.fence ||
+      streamId === undefined ||
+      streamAttempt === undefined ||
+      generation.status !== "outcome_unknown"
+    )
+      return false;
+    const run = await ctx.db.get("runs", generation.runId);
+    if (
+      !run ||
+      run.activeGenerationId !== generation._id ||
+      run.cancelRequested ||
+      !(await activeThread(ctx, run.threadId))
+    )
+      return false;
+    const stream = await generationText.get(ctx, {
+      streamId,
+    });
+    if (
+      !stream ||
+      stream.attempt !== streamAttempt ||
+      stream.status === "done" ||
+      stream.status === "failed" ||
+      stream.status === "canceled" ||
+      stream.status === "deleting"
+    )
+      return false;
+    await generationText.append(ctx, {
+      streamId,
+      attempt: streamAttempt,
+      event: args.text,
+    });
+    return true;
+  },
+});
+
+/** Package-managed bounded drain for a projection that is already deleting. */
+export const maintainLiveOutput = internalMutation({
+  args: generationText.args.run,
+  returns: generationText.returns.run,
+  handler: async (ctx, args) =>
+    await generationText.run(ctx, args, {
+      run: liveOutputMaintenance as never,
+    }),
+});
+
+/** Start Stream V6's bounded deletion only after the reconnect grace period. */
+export const expireLiveOutput = internalMutation({
+  args: { streamId: v.id("generationText") },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    await generationText.deleteIfExpired(
+      ctx,
+      { streamId: args.streamId, cutoff: Date.now() },
+      { run: liveOutputMaintenance as never },
+    );
+    return null;
+  },
+});
+
 /** Release temporary output-file ownership before a Generation becomes terminal. */
 async function releaseStagedOutput(
   ctx: MutationCtx,
@@ -562,6 +756,128 @@ async function releaseStagedOutput(
   if (!staged) return;
   await changeRefcount(ctx, staged.output.fileIds ?? [], []);
   await ctx.db.delete("generationOutputs", staged._id);
+}
+
+async function deleteLiveOutput(
+  ctx: MutationCtx,
+  generation: Doc<"generations">,
+) {
+  const streamId = generation.liveOutputStreamId;
+  if (streamId === undefined) return;
+  const stream = await generationText.get(ctx, {
+    streamId,
+  });
+  if (!stream || stream.status === "deleting") return;
+  await generationText.delete(
+    ctx,
+    { streamId },
+    { run: liveOutputMaintenance as never },
+  );
+}
+
+async function retainTerminalLiveOutput(
+  ctx: MutationCtx,
+  generation: Doc<"generations">,
+) {
+  const streamId = generation.liveOutputStreamId;
+  if (streamId === undefined) return;
+  const stream = await generationText.get(ctx, { streamId });
+  if (!stream || stream.status === "deleting") return;
+  await generationText.touch(ctx, {
+    streamId,
+    expiresAt: Date.now() + LIVE_OUTPUT_RECONNECT_GRACE_MS,
+  });
+  await ctx.scheduler.runAfter(
+    LIVE_OUTPUT_RECONNECT_GRACE_MS,
+    internal.runs.expireLiveOutput,
+    { streamId },
+  );
+}
+
+async function terminalizeLiveOutput(
+  ctx: MutationCtx,
+  generation: Doc<"generations">,
+  status: "done" | "failed" | "canceled",
+  error?: string,
+) {
+  const streamId = generation.liveOutputStreamId;
+  const streamAttempt = generation.liveOutputAttempt;
+  if (streamId === undefined || streamAttempt === undefined) return;
+  const stream = await generationText.get(ctx, {
+    streamId,
+  });
+  if (!stream || stream.attempt !== streamAttempt) return;
+  if (stream.status === "pending" || stream.status === "streaming") {
+    if (status === "done") {
+      await generationText.complete(ctx, {
+        streamId,
+        attempt: streamAttempt,
+      });
+    } else if (status === "canceled") {
+      await generationText.cancel(ctx, {
+        streamId,
+        attempt: streamAttempt,
+      });
+    } else {
+      await generationText.fail(ctx, {
+        streamId,
+        attempt: streamAttempt,
+        error: {
+          code: "generation_failed",
+          message: error ?? "Generation failed",
+        },
+      });
+    }
+  }
+  await retainTerminalLiveOutput(ctx, generation);
+}
+
+const liveOutputTerminalStatus = v.union(
+  v.literal("done"),
+  v.literal("failed"),
+  v.literal("canceled"),
+);
+
+/**
+ * Settlement runs after durable Run/Message state commits, so a transient
+ * Stream package failure can never roll back the canonical outcome.
+ */
+export const settleLiveOutput = internalMutation({
+  args: {
+    generationId: v.id("generations"),
+    status: liveOutputTerminalStatus,
+    error: v.optional(v.string()),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const generation = await ctx.db.get("generations", args.generationId);
+    if (!generation) return null;
+    const currentTerminal =
+      generation.status === "completed"
+        ? "done"
+        : generation.status === "canceled"
+          ? "canceled"
+          : generation.status === "failed" ||
+              generation.status === "input_changed"
+            ? "failed"
+            : null;
+    if (currentTerminal !== args.status) return null;
+    await terminalizeLiveOutput(ctx, generation, args.status, args.error);
+    return null;
+  },
+});
+
+async function scheduleLiveOutputSettlement(
+  ctx: MutationCtx,
+  generationId: Id<"generations">,
+  status: typeof liveOutputTerminalStatus.type,
+  error?: string,
+) {
+  await ctx.scheduler.runAfter(0, internal.runs.settleLiveOutput, {
+    generationId,
+    status,
+    error,
+  });
 }
 
 async function terminalizeGeneration(
@@ -578,6 +894,12 @@ async function terminalizeGeneration(
     watchdogEpoch: generation.watchdogEpoch + 1,
     watchdogDeadline: undefined,
   });
+  await scheduleLiveOutputSettlement(
+    ctx,
+    generation._id,
+    status === "canceled" ? "canceled" : "failed",
+    error,
+  );
 }
 
 /**
@@ -607,6 +929,9 @@ export async function deleteRunsPageForThreadId(
   )[0];
   if (generation) {
     await releaseStagedOutput(ctx, generation._id);
+    // Aggregate deletion does not retain the reconnect grace: no surviving
+    // Run may keep a presentation projection after its Thread is gone.
+    await deleteLiveOutput(ctx, generation);
     await ctx.db.delete("generationInputs", generation.inputId);
     await ctx.db.delete("generations", generation._id);
     return { isDone: false, runId: run._id };
@@ -683,6 +1008,9 @@ const prepared = v.object({
   modelRevision: v.string(),
   modelConfig: v.any(),
   messages: v.array(modelInputMessage),
+  liveOutput: v.object({
+    fence: v.number(),
+  }),
 });
 const dispatchResult = v.union(
   prepared,
@@ -734,6 +1062,23 @@ export const dispatch = internalMutation({
       });
       return { kind: "input-changed" as const };
     }
+    const liveOutputStreamId = generation.liveOutputStreamId;
+    if (liveOutputStreamId !== undefined) {
+      const liveOutputStream = await generationText.get(ctx, {
+        streamId: liveOutputStreamId,
+      });
+      if (liveOutputStream && liveOutputStream.status !== "deleting") {
+        await generationText.touch(ctx, {
+          streamId: liveOutputStreamId,
+          expiresAt: Date.now() + INITIAL_LIVE_OUTPUT_EXPIRY_MS,
+        });
+        await ctx.scheduler.runAfter(
+          INITIAL_LIVE_OUTPUT_EXPIRY_MS,
+          internal.runs.expireLiveOutput,
+          { streamId: liveOutputStreamId },
+        );
+      }
+    }
     await ctx.db.patch("generations", generation._id, {
       status: "outcome_unknown",
       leaseExpiresAt: undefined,
@@ -757,6 +1102,9 @@ export const dispatch = internalMutation({
       modelRevision: generation.modelRevision,
       modelConfig: generation.modelConfig,
       messages: checkpoint.rows.map(semanticMessage),
+      liveOutput: {
+        fence: generation.fence,
+      },
     };
   },
 });
@@ -979,6 +1327,7 @@ export const finalizeOutput = internalMutation({
       // A late success resolves an earlier requires_attention diagnostic.
       error: undefined,
     });
+    await scheduleLiveOutputSettlement(ctx, generation._id, "done");
     return true;
   },
 });
@@ -1010,6 +1359,12 @@ export const failKnown = internalMutation({
         status: "failed",
         error: args.message,
       });
+    await scheduleLiveOutputSettlement(
+      ctx,
+      generation._id,
+      "failed",
+      `${args.code}: ${args.message}`,
+    );
     return true;
   },
 });
@@ -1051,6 +1406,7 @@ type DriverArgs = {
   input: { messages: (typeof modelInputMessage.type)[] };
   config: { revision: string; value: Value };
   runIdempotencyKey: string;
+  liveOutput: { fence: number };
 };
 type DriverResult =
   | {
@@ -1094,6 +1450,7 @@ async function execute(ctx: ActionCtx, runId: Id<"runs">) {
         value: input.modelConfig,
       },
       runIdempotencyKey: input.runIdempotencyKey,
+      liveOutput: input.liveOutput,
     });
     if (result.kind === "success") {
       if (

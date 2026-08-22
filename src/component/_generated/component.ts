@@ -5496,6 +5496,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       >;
     };
     runs: {
+      appendLiveOutput: FunctionReference<
+        "mutation",
+        "internal",
+        { fence: number; generationId: string; text: string },
+        boolean,
+        Name
+      >;
       cancel: FunctionReference<
         "mutation",
         "internal",
@@ -5607,6 +5614,39 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             threadId: string;
           }>;
         },
+        Name
+      >;
+      readLiveOutput: FunctionReference<
+        "query",
+        "internal",
+        {
+          generationId: string;
+          runId: string;
+          streamArgs: { cursor: string | null; numItems: number };
+        },
+        | {
+            attempt: number;
+            caughtUp: boolean;
+            continueCursor: string;
+            page: Array<{
+              event: string;
+              key: { commitTs: bigint; creationTime: number };
+            }>;
+            status: "pending" | "streaming" | "done" | "canceled";
+            streamId: string;
+          }
+        | {
+            attempt: number;
+            caughtUp: boolean;
+            continueCursor: string;
+            error: { code: string; message: string };
+            page: Array<{
+              event: string;
+              key: { commitTs: bigint; creationTime: number };
+            }>;
+            status: "failed";
+            streamId: string;
+          },
         Name
       >;
       start: FunctionReference<
